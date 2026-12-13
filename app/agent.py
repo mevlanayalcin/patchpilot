@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import sys
+import tempfile
 import time
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
@@ -341,7 +342,8 @@ def _coverage_lines(analysis: dict) -> list[str]:
         notes.append(
             f"- **Advisory detail incomplete**: hydrated {status.get('hydrated', 0)} "
             f"of {status.get('hydrated', 0) + status.get('unhydrated', 0)} ids; "
-            f"{status.get('unhydrated', 0)} remain UNKNOWN."
+            f"{status.get('unhydrated', 0)} remain UNKNOWN "
+            "(fix unknown, not hydrated)."
         )
     if status.get("skipped"):
         notes.append(
@@ -982,37 +984,71 @@ def _seed_file() -> Path:
     return base / "agent_seed"
 
 
+def _read_seed_file(path: Path) -> str:
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    if len(value) < 16:
+        # Empty or partially written files are treated as missing.
+        return ""
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return value
+
+
+def _persist_seed(path: Path, value: str) -> None:
+    """Atomically publish ``value`` without exposing a partial seed file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=".agent_seed.", text=True
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(value + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, 0o600)
+        try:
+            # link() is atomic and fails if another process already published a seed.
+            os.link(temp_name, path)
+        except FileExistsError:
+            existing = _read_seed_file(path)
+            if existing:
+                return
+            os.replace(temp_name, path)
+        except OSError:
+            os.replace(temp_name, path)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+
+
 def agent_seed() -> str:
     """Return a private, stable seed: env override or a 0600 mode persisted file.
 
     The old public ``sha256("patchpilot-seed::<name>")`` derivation let anyone
     reproduce the identity; the seed is now 256 bits from the OS CSPRNG and the
-    file is readable by the operator only.
+    file is readable by the operator only. Read-only filesystems yield an ephemeral
+    seed instead of a 500 from ``/api/health``.
     """
     seed = (os.getenv("AGENT_SEED") or "").strip()
     if seed:
         return seed
     path = _seed_file()
-    try:
-        existing = path.read_text(encoding="utf-8").strip()
-    except (FileNotFoundError, OSError):
-        existing = ""
+    existing = _read_seed_file(path)
     if existing:
         return existing
     generated = secrets.token_hex(32)
-    path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        # Another process created the seed between the read and the exclusive open.
-        return path.read_text(encoding="utf-8").strip()
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(generated + "\n")
-    try:
-        os.chmod(path, 0o600)
+        _persist_seed(path, generated)
     except OSError:
-        pass
-    return generated
+        return generated
+    return _read_seed_file(path) or generated
 
 
 def _env_bool(name: str, default: bool) -> bool:

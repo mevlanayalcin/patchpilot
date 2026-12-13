@@ -133,4 +133,6 @@ Bodies over 64KB get `413`, including chunked uploads without a `Content-Length`
 The optional usage ping sends only `u_<24 hex chars>`, an HMAC-SHA256 of
 `project:channel:sender` keyed with the ingest key. Raw sender ids are never logged or
 transmitted, and the ping is disabled unless `MS_PROJECT_ID` and `MS_INGEST_KEY` are
-set. It never fires under pytest.
+set. It never fires under pytest. The workbench loads no third-party browser script and
+makes no analytics request; `MERRY_SHIPMAS_TELEMETRY_SLOT` is a documented marker, not
+an external include.

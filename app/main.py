@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from app import __version__
-from app.advisory import analyze_packages, detect_conflicts, license_risk
+from app.advisory import analyze_packages, detect_conflicts, license_risk, parse_semver
 from app.nebius_client import NebiusClient
 from app.parsers import is_safe_package_name, is_safe_version, parse_user_input
 from app.telemetry import telemetry_status
@@ -144,11 +144,38 @@ def _fallback_advisory(report: dict) -> str:
             row.get("severity") or "CLEAN",
         ),
     )
+    unverified = [
+        row
+        for row in rows
+        if row.get("findings_status") not in {None, "clean", "findings"}
+    ]
     if report.get("total_cves"):
+        target = riskiest.get("minimal_safe_version")
+        current = riskiest.get("current_version")
+        verified = (
+            target
+            and target != "*"
+            and current
+            and current != "*"
+            and riskiest.get("findings_status") in {None, "clean", "findings"}
+            and parse_semver(str(target)) > parse_semver(str(current))
+        )
+        if verified:
+            return (
+                f"{report['total_cves']} known vulnerabilities across {len(rows)} packages "
+                f"({report.get('critical_count', 0)} critical). Patch {riskiest['name']} to "
+                f"{target} first, then re-run the audit."
+            )
         return (
             f"{report['total_cves']} known vulnerabilities across {len(rows)} packages "
-            f"({report.get('critical_count', 0)} critical). Patch {riskiest['name']} to "
-            f"{riskiest.get('minimal_safe_version')} first, then re-run the audit."
+            f"({report.get('critical_count', 0)} critical). No verified fix is available "
+            f"for {riskiest['name']}; review its open advisories before upgrading."
+        )
+    if unverified:
+        return (
+            f"No hydrated CVEs, but {len(unverified)} of {len(rows)} package(s) have "
+            "incomplete OSV coverage. Treat this as unverified, not clean, and re-run "
+            "the audit."
         )
     return (
         f"No known CVEs across {len(rows)} audited versions. Keep majors pinned and "
@@ -164,6 +191,7 @@ def _advisory_prompt(report: dict, meta: dict) -> str:
         "safety_score": report.get("safety_score"),
         "total_cves": report.get("total_cves"),
         "critical_count": report.get("critical_count"),
+        "osv_status": report.get("osv_status"),
         "conflicts": [item.get("kind") for item in report.get("conflicts") or []],
         "packages": [
             {
@@ -173,6 +201,10 @@ def _advisory_prompt(report: dict, meta: dict) -> str:
                 "latest": row.get("latest_version"),
                 "minimal_safe": row.get("minimal_safe_version"),
                 "severity": row.get("severity"),
+                "findings_status": row.get("findings_status"),
+                "open_advisories": [
+                    item.get("id") for item in (row.get("open_advisories") or [])[:3]
+                ],
                 "license": row.get("license"),
                 "deprecated": row.get("deprecated"),
                 "vulns": [

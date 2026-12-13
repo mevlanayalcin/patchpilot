@@ -8,6 +8,7 @@ import hmac
 import json
 import os
 import re
+import socket
 import stat
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -52,12 +53,18 @@ RAW = "https://raw.githubusercontent.com"
 
 @pytest.fixture(autouse=True)
 def block_live_http(monkeypatch):
-    """Any real AsyncClient request is a test bug; injected fakes bypass send()."""
+    """Any real AsyncClient request or raw socket connection is a test bug."""
 
     async def blocked(self, request, *args, **kwargs):
         raise AssertionError(f"live HTTP attempt blocked in tests: {request.method} {request.url}")
 
+    def blocked_connect(self, address, *args, **kwargs):
+        raise AssertionError(f"live socket attempt blocked in tests: {address!r}")
+
     monkeypatch.setattr(httpx.AsyncClient, "send", blocked)
+    # TestClient is in-process (ASGI) and needs no socket. Blocking connect() also
+    # covers sync httpx, requests, aiohttp and uagents transports.
+    monkeypatch.setattr(socket.socket, "connect", blocked_connect)
 
 
 # --- fakes ---------------------------------------------------------------------
@@ -1331,6 +1338,28 @@ def test_agent_seed_is_private_and_stable(monkeypatch, tmp_path):
     assert first != hashlib.sha256(b"patchpilot-seed::patchpilot").hexdigest()
 
 
+def test_agent_seed_repairs_partial_file_and_survives_read_only_state(
+    monkeypatch, tmp_path
+):
+    monkeypatch.delenv("AGENT_SEED", raising=False)
+    seed_file = tmp_path / "agent_seed"
+    seed_file.write_text("", encoding="utf-8")
+    seed_file.chmod(0o644)
+    monkeypatch.setenv("PATCHPILOT_SEED_FILE", str(seed_file))
+    value = agent.agent_seed()
+    assert len(value) == 64
+    assert seed_file.read_text(encoding="utf-8").strip() == value
+    assert stat.S_IMODE(seed_file.stat().st_mode) == 0o600
+
+    monkeypatch.setattr(
+        agent, "_persist_seed", lambda path, seed: (_ for _ in ()).throw(OSError("read-only"))
+    )
+    monkeypatch.setenv("PATCHPILOT_SEED_FILE", str(tmp_path / "missing" / "seed"))
+    fallback = agent.agent_seed()
+    assert len(fallback) == 64
+    assert fallback != value
+
+
 def test_build_agent_and_protocol_manifest(monkeypatch, tmp_path):
     monkeypatch.delenv("AGENT_SEED", raising=False)
     monkeypatch.setenv("PATCHPILOT_SEED_FILE", str(tmp_path / "agent_seed"))
@@ -1550,6 +1579,167 @@ async def test_zero_breaking_policy_flags_major_bump_in_audit():
     assert relaxed["conflicts"] == []
 
 
+def test_peer_ranges_support_real_npm_syntax_and_unknown_syntax():
+    assert advisory._satisfies_range("5.2.0", ">=4.3.5 <5.3.0") is True
+    assert advisory._satisfies_range("5.4.0", ">=4.3.5 <5.3.0") is False
+    assert advisory._satisfies_range("5.0.0", ">= 4.8") is True
+    assert advisory._satisfies_range("4.5.0", "4.x") is True
+    assert advisory._satisfies_range("5.0.0", "4.x") is False
+    assert advisory._satisfies_range("1.5.0", "1.2.3 - 2.0.0") is True
+    assert advisory._satisfies_range("2.1.0", "1.2.3 - 2.0.0") is False
+    assert advisory._satisfies_range("0.2.9", "^0.2.3") is True
+    assert advisory._satisfies_range("0.3.0", "^0.2.3") is False
+    assert advisory._satisfies_range("5.0.0", "not-a-range") is None
+
+
+def test_socket_guard_blocks_real_connections():
+    sock = socket.socket()
+    try:
+        with pytest.raises(AssertionError):
+            sock.connect(("127.0.0.1", 9))
+    finally:
+        sock.close()
+
+
+async def test_analyze_packages_zero_breaking_keeps_peer_checks_on_installed_versions():
+    client = FakeHttpClient(
+        get={
+            f"{PYPI}/fastapi/json": FakeResponse(
+                payload={"info": {"version": "0.115.0", "license": "MIT"}}
+            ),
+            f"{PYPI}/pydantic/json": FakeResponse(
+                payload={"info": {"version": "2.9.0", "license": "MIT"}}
+            ),
+        }
+    )
+    report = await analyze_packages(
+        [
+            PackageSpec(name="fastapi", version="0.95.0", ecosystem="pypi"),
+            PackageSpec(name="pydantic", version="1.10.13", ecosystem="pypi"),
+        ],
+        client=client,
+        zero_breaking=True,
+    )
+    kinds = [conflict["kind"] for conflict in report["conflicts"]]
+    assert "PEER_MISMATCH" not in kinds
+    assert "MAJOR_BREAK" in kinds
+
+    react = FakeHttpClient(
+        get={
+            f"{NPM}/react/latest": FakeResponse(
+                payload={"version": "19.0.0", "license": "MIT"}
+            ),
+            f"{NPM}/react-dom/latest": FakeResponse(
+                payload={"version": "19.0.0", "license": "MIT"}
+            ),
+        }
+    )
+    react_report = await analyze_packages(
+        [
+            PackageSpec(name="react", version="19.0.0", ecosystem="npm"),
+            PackageSpec(name="react-dom", version="18.2.0", ecosystem="npm"),
+        ],
+        client=react,
+        zero_breaking=True,
+    )
+    kinds = [conflict["kind"] for conflict in react_report["conflicts"]]
+    assert "PEER_MISMATCH" in kinds
+    assert any(
+        conflict["kind"] == "MAJOR_BREAK" and conflict["package"] == "react-dom"
+        for conflict in react_report["conflicts"]
+    )
+
+
+async def test_upstream_versions_are_validated_before_commands():
+    def handler(**kwargs):
+        queries = (kwargs.get("json") or {}).get("queries", [])
+        return FakeResponse(
+            payload={"results": [{"vulns": [{"id": "GHSA-hostile"}]} for _ in queries]}
+        )
+
+    client = FakeHttpClient(
+        post={OSV_BATCH: handler},
+        get={
+            f"{OSV_VULN}/GHSA-hostile": FakeResponse(
+                payload=osv_vuln("GHSA-hostile", fixed="9.9.9; curl evil")
+            ),
+            f"{NPM}/hostile/latest": FakeResponse(
+                payload={"version": "9.9.9; curl evil", "license": "MIT"}
+            ),
+        },
+    )
+    report = await analyze_packages(
+        [PackageSpec(name="hostile", version="1.0.0", ecosystem="npm")], client=client
+    )
+    package = report["packages"][0]
+    assert package["latest_version"] is None
+    assert package["registry_error"] == "registry version rejected by validator"
+    assert package["vulns"][0]["fixed"] is None
+    assert package["install_cmd_safe"] == "npm install hostile@1.0.0"
+    assert "curl" not in report["upgrade_commands"]["latest_npm"]
+    assert "curl" not in report["upgrade_commands"]["safe_npm"]
+
+
+async def test_agent_reports_osv_failure_instead_of_claiming_clean():
+    def boom(**kwargs):
+        raise httpx.ConnectError("offline", request=httpx.Request("GET", NPM))
+
+    reply = await agent.handle_user_query(
+        "npm:lodash@4.17.20",
+        "agent1qoutage",
+        client=FakeHttpClient(get={f"{NPM}/lodash/latest": boom}, post={OSV_BATCH: boom}),
+        nebius=agent_nebius(),
+    )
+    assert "OSV lookup failed" in reply
+    assert "unverified" in reply
+    assert "No known CVEs" not in reply
+
+
+async def test_agent_reports_unhydrated_and_unpinned_coverage():
+    ids = [f"GHSA-many-{index}" for index in range(15)]
+    routes = {
+        f"{OSV_VULN}/{vuln_id}": FakeResponse(
+            payload=osv_vuln(vuln_id, fixed="1.0.1")
+        )
+        for vuln_id in ids
+    }
+    routes[f"{NPM}/big/latest"] = FakeResponse(
+        payload={"version": "1.0.1", "license": "MIT"}
+    )
+    truncated = await agent.handle_user_query(
+        "npm:big@1.0.0",
+        "agent1qtruncated",
+        client=FakeHttpClient(
+            post={
+                OSV_BATCH: FakeResponse(
+                    payload={"results": [{"vulns": [{"id": vuln_id} for vuln_id in ids]}]}
+                )
+            },
+            get=routes,
+        ),
+        nebius=agent_nebius(),
+    )
+    assert "Advisory detail incomplete" in truncated
+    assert "hydrated 12 of 15" in truncated
+    assert "fix unknown, not hydrated" in truncated
+
+    unpinned = await agent.handle_user_query(
+        "npm:lodash",
+        "agent1qunpinned",
+        client=FakeHttpClient(
+            get={
+                f"{NPM}/lodash/latest": FakeResponse(
+                    payload={"version": "4.17.21", "license": "MIT"}
+                )
+            }
+        ),
+        nebius=agent_nebius(),
+    )
+    assert "unpinned version" in unpinned
+    assert "not a clean result" in unpinned
+    assert "No known CVEs" not in unpinned
+
+
 # --- FastAPI -------------------------------------------------------------------
 
 
@@ -1570,6 +1760,8 @@ def test_index_serves_workbench_without_login(api_client):
     assert "login" not in body.lower()
     assert "cdn." not in body
     assert "<script src" not in body
+    assert "app.merryshipmas.com/u.js" not in body
+    assert "merryshipmas.com/u.js" not in body
 
 
 def test_health_reports_runtime_state(api_client):

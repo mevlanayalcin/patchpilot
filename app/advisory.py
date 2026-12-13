@@ -817,22 +817,25 @@ def _parse_peer_clauses(spec: str) -> list[tuple[str, tuple[int, int, int], int,
 
 def _parse_peer_version(raw: str) -> tuple[tuple[int, int, int], int, bool] | None:
     core = raw.split("-", 1)[0]
-    if not core or core.startswith("v"):
-        core = core[1:] if core.startswith("v") else core
+    if core.startswith("v"):
+        core = core[1:]
     parts = core.split(".")
     if len(parts) > 3 or not parts:
         return None
     numbers: list[int] = []
     wildcard = False
-    for part in parts:
+    precision = len(parts)
+    for index, part in enumerate(parts):
         if part in {"x", "X", "*"}:
             numbers.append(0)
-            wildcard = True
+            if not wildcard:
+                wildcard = True
+                precision = index
         elif part.isdigit():
             numbers.append(int(part))
         else:
             return None
-    precision = len(parts)
+    precision = max(1, precision)
     while len(numbers) < 3:
         numbers.append(0)
     return (numbers[0], numbers[1], numbers[2]), precision, wildcard
