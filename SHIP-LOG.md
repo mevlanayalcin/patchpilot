@@ -77,32 +77,32 @@ machine; nothing below is estimated.
 
 ## Verification (real, this machine)
 
-Final suite: 141 tests, run normally and again with every proxy variable pointed at a
+Final suite: 142 tests, run normally and again with every proxy variable pointed at a
 dead port. Both captures are below; the same two blocks are in the delivery packet.
 
 ```
 $ .venv/bin/python -m pytest -q
-........................................................................ [ 51%]
-.....................................................................    [100%]
-141 passed in 0.95s
+........................................................................ [ 50%]
+......................................................................   [100%]
+142 passed in 1.54s
 ```
 
 ```
 $ env -u NEBIUS_API_KEY -u MS_PROJECT_ID -u MS_INGEST_KEY HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 NO_PROXY= no_proxy= .venv/bin/python -m pytest -q
-........................................................................ [ 51%]
-.....................................................................    [100%]
-141 passed in 1.01s
+........................................................................ [ 50%]
+......................................................................   [100%]
+142 passed in 1.54s
 ```
 
 Collection count and the selected round-four/five/six tests, verbatim:
 
 ```
 $ .venv/bin/python -m pytest --collect-only -q | tail -1
-141 tests collected in 0.20s
+142 tests collected in 0.23s
 ```
 
 ```
-$ .venv/bin/python -m pytest -v -k "resolution_clears or compound_pip_requirements or non_string_metadata or registry_metadata_text or pagination_only or zero_x or top_findings or summary_reports or fallback_footer or package_cap or allowed_origins or swap_commands or nearest_fix or github_does_not_follow_redirects" tests/test_patchpilot.py
+$ .venv/bin/python -m pytest -v -k "resolution_clears or compound_pip_requirements or non_string_metadata or registry_metadata_text or pagination_only or zero_x or top_findings or summary_reports or fallback_footer or package_cap or allowed_origins or swap_commands or nearest_fix or github_does_not_follow_redirects or incomplete_audit" tests/test_patchpilot.py
 ============================= test session starts ==============================
 platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0 -- /home/dell/.gemini/antigravity/scratch/patchpilot/.venv/bin/python
 cachedir: .pytest_cache
@@ -110,34 +110,35 @@ rootdir: /home/dell/.gemini/antigravity/scratch/patchpilot
 configfile: pytest.ini
 plugins: platformdirs-4.14.10, anyio-4.16.0, asyncio-1.5.0
 asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
-collecting ... collected 141 items / 117 deselected / 24 selected
+collecting ... collected 142 items / 117 deselected / 25 selected
 
 tests/test_patchpilot.py::test_parse_user_input_github_does_not_follow_redirects PASSED [  4%]
 tests/test_patchpilot.py::test_parse_user_input_detects_compound_pip_requirements_as_pypi PASSED [  8%]
 tests/test_patchpilot.py::test_zero_x_peer_alignment_uses_align_major_and_zero_breaking PASSED [ 12%]
 tests/test_patchpilot.py::test_zero_x_safe_targets_stay_on_the_same_minor_line PASSED [ 16%]
 tests/test_patchpilot.py::test_zero_x_safe_command_never_crosses_a_minor PASSED [ 20%]
-tests/test_patchpilot.py::test_top_findings_are_severity_ordered_and_show_the_safe_fix PASSED [ 25%]
-tests/test_patchpilot.py::test_summary_reports_unknown_severities PASSED [ 29%]
-tests/test_patchpilot.py::test_fallback_footer_does_not_claim_a_model_call PASSED [ 33%]
-tests/test_patchpilot.py::test_registry_metadata_text_is_sanitized_before_reply PASSED [ 37%]
-tests/test_patchpilot.py::test_pagination_only_coverage_has_its_own_wording PASSED [ 41%]
-tests/test_patchpilot.py::test_coverage_nearest_fix_is_numeric_not_list_order PASSED [ 45%]
-tests/test_patchpilot.py::test_allowed_origins_follow_public_base PASSED [ 50%]
-tests/test_patchpilot.py::test_audit_endpoint_rejects_more_than_the_package_cap PASSED [ 54%]
-tests/test_patchpilot.py::test_simulate_upgrade_suppresses_swap_commands_when_conflicted PASSED [ 58%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[react-peer-payload0] PASSED [ 62%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[react-dom-staged-alone-payload1] PASSED [ 66%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[types-react-staged-alone-payload2] PASSED [ 70%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[next-react-payload3] PASSED [ 75%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[fastapi-pydantic-payload4] PASSED [ 79%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[types-react-payload5] PASSED [ 83%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[typescript-plugin-payload6] PASSED [ 87%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[major-break-payload7] PASSED [ 91%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[license-swap-payload8] PASSED [ 95%]
-tests/test_patchpilot.py::test_simulate_upgrade_rejects_non_string_metadata PASSED [100%]
+tests/test_patchpilot.py::test_top_findings_are_severity_ordered_and_show_the_safe_fix PASSED [ 24%]
+tests/test_patchpilot.py::test_summary_reports_unknown_severities PASSED [ 28%]
+tests/test_patchpilot.py::test_fallback_footer_does_not_claim_a_model_call PASSED [ 32%]
+tests/test_patchpilot.py::test_registry_metadata_text_is_sanitized_before_reply PASSED [ 36%]
+tests/test_patchpilot.py::test_pagination_only_coverage_has_its_own_wording PASSED [ 40%]
+tests/test_patchpilot.py::test_coverage_nearest_fix_is_numeric_not_list_order PASSED [ 44%]
+tests/test_patchpilot.py::test_allowed_origins_follow_public_base PASSED [ 48%]
+tests/test_patchpilot.py::test_audit_endpoint_rejects_more_than_the_package_cap PASSED [ 52%]
+tests/test_patchpilot.py::test_simulate_upgrade_suppresses_swap_commands_when_conflicted PASSED [ 56%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[react-peer-payload0] PASSED [ 60%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[react-dom-staged-alone-payload1] PASSED [ 64%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[types-react-staged-alone-payload2] PASSED [ 68%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[next-react-payload3] PASSED [ 72%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[fastapi-pydantic-payload4] PASSED [ 76%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[types-react-payload5] PASSED [ 80%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[typescript-plugin-payload6] PASSED [ 84%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[major-break-payload7] PASSED [ 88%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[license-swap-payload8] PASSED [ 92%]
+tests/test_patchpilot.py::test_simulate_upgrade_rejects_non_string_metadata PASSED [ 96%]
+tests/test_patchpilot.py::test_workbench_marks_partial_osv_grade_with_incomplete_audit_label PASSED [100%]
 
-====================== 24 passed, 117 deselected in 0.28s ======================
+====================== 25 passed, 117 deselected in 0.37s ======================
 ```
 
 An autouse fixture replaces `httpx.AsyncClient.send` with a hard failure and blocks
@@ -246,8 +247,8 @@ inline scripts: 1
 $ node --check /tmp/opencode/patchpilot-static.js
 (no output, exit 0)
 $ sha256sum static/index.html /tmp/opencode/patchpilot-static.js
-e025b1ddcddf340d09b1c5ce6645c55b4b596d0f836eba79f040c3a8f670d01e  static/index.html
-41ad8718a8a6f1970b546275e432e294c02887ea35600faf8ccea3260f7c5cbd  /tmp/opencode/patchpilot-static.js
+40656a5fd4bfa5baad1545445cd72309ba7e48530837526f982be1aed27dbb61  static/index.html
+1ba91231fe4e52f19510565f63a948e57a4fd15ec49aa49b2cdb0abc46603ccc  /tmp/opencode/patchpilot-static.js
 ```
 
 The workbench default command block is labelled "verified same-release-line defaults"; the
@@ -274,7 +275,7 @@ command pane says the command is blocked instead of printing one.
   suggesting a version that may not exist.
 - The agent's Nebius narration is advisory prose and is not authoritative: the header,
   grade, findings, telemetry and commands are computed by the deterministic engine, and
-  the model never supplies them. In the live run below the narration rounds the axios
+  the model never supplies them. In the real-Nebius transcript above the narration rounds the axios
   fix up to `0.31.0`, while the deterministic finding rows read `0.30.3`, `0.31.1` and
   `0.31.1`. A missing key prints "no model call was made"; an attempted or failed call
   prints "model output was not used", and neither prints a model name or tok/s figure.

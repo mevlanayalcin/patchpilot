@@ -2711,7 +2711,7 @@ def test_simulate_upgrade_rejects_non_string_metadata(api_client):
         response = api_client.post(
             "/api/simulate-upgrade", json={"packages": [row], "staged": {}}
         )
-        assert response.status_code in {400, 422}, (field, value, response.status_code)
+        assert response.status_code == 400, (field, value, response.status_code)
 
 
 def test_simulate_upgrade_rejects_shell_metacharacters(api_client):
