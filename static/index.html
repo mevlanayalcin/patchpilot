@@ -97,6 +97,7 @@
   .sev.CRITICAL { color: var(--critical); border-color: #55202d; background: #1e1116; }
   .sev.HIGH { color: var(--bad); border-color: #4d2222; background: #1d1212; }
   .sev.MEDIUM { color: var(--warn); border-color: #4d3f1f; background: #1d1810; }
+  .sev.UNKNOWN { color: #d7c27a; border-color: #4d3f1f; background: #1d1810; }
   .sev.LOW { color: #9fd6ff; border-color: #23465b; background: #0f1a22; }
   .sev.CLEAN { color: var(--ok); border-color: #1f4d3d; background: #0f1d18; }
   .muted { color: var(--muted); }
@@ -334,7 +335,7 @@ function syncHistoryButtons() {
 }
 
 function severityRank(severity) {
-  return { CRITICAL: 4, HIGH: 3, MEDIUM: 2, LOW: 1, CLEAN: 0 }[severity] || 0;
+  return { CRITICAL: 5, HIGH: 4, MEDIUM: 3, UNKNOWN: 2, LOW: 1, CLEAN: 0 }[severity] || 0;
 }
 
 function stageVersion(name, version) {
@@ -366,14 +367,23 @@ function redo() {
   restore(state.history[state.historyIndex]);
 }
 
+function osvLabel(status) {
+  const data = status || {};
+  if (data.ok === false) return "failed";
+  if (data.partial || data.skipped) return "partial";
+  return "ok";
+}
+
 function renderSummary(report) {
+  const osv = report.osv_status || {};
   const chips = [
     ["Grade", report.grade || "F"],
     ["Safety", (report.safety_score || 0) + "/100"],
     ["CVEs", report.total_cves || 0],
     ["Critical", report.critical_count || 0],
     ["Packages", report.package_count || 0],
-    ["Conflicts", (report.conflicts || []).length]
+    ["Conflicts", (report.conflicts || []).length],
+    ["OSV", osvLabel(osv)]
   ];
   el("summary").innerHTML = chips.map(([label, value]) =>
     '<div class="chip"><span>' + esc(label) + "</span><b>" + esc(value) + "</b></div>"
@@ -393,6 +403,15 @@ function renderRows() {
       .join("\n");
     const deprecated = row.deprecated ? ' <span class="badge-inline">deprecated</span>' : "";
     const swap = row.alternative ? ' <span class="badge-inline">swap: ' + esc(row.alternative.name) + "</span>" : "";
+    const findingLabels = {
+      skipped_unpinned: "unpinned — not queried",
+      lookup_failed: "OSV lookup failed",
+      partial: "partial advisory detail"
+    };
+    const findingBadge = findingLabels[row.findings_status]
+      ? ' <span class="badge-inline">' + esc(findingLabels[row.findings_status]) + "</span>"
+      : "";
+    const openCount = (row.open_advisories || []).length;
     const stageSafe = row.minimal_safe_version && row.minimal_safe_version !== "*"
       ? '<button class="btn tiny" data-stage="' + esc(row.name) + '" data-version="' + esc(row.minimal_safe_version) + '">Safe</button>'
       : "";
@@ -400,12 +419,13 @@ function renderRows() {
       ? '<button class="btn tiny" data-stage="' + esc(row.name) + '" data-version="' + esc(row.latest_version) + '">Latest</button>'
       : "";
     return "<tr>"
-      + "<td><code>" + esc(row.name) + "</code>" + deprecated + swap + "</td>"
+      + "<td><code>" + esc(row.name) + "</code>" + deprecated + swap + findingBadge + "</td>"
       + "<td class=\"mono\">" + esc(row.current_version) + "</td>"
       + "<td class=\"mono\">" + esc(row.latest_version || "n/a") + "</td>"
       + "<td class=\"mono\">" + esc(row.minimal_safe_version || "n/a") + "</td>"
       + '<td><span class="sev ' + esc(row.severity || "CLEAN") + '">' + esc(row.severity || "CLEAN") + "</span></td>"
-      + '<td title="' + esc(vulnTitles) + '">' + ((row.vulns || []).length) + "</td>"
+      + '<td title="' + esc(vulnTitles) + '">' + ((row.vulns || []).length)
+      + (openCount ? ' <span class="badge-inline">' + esc(openCount) + " open</span>" : "") + "</td>"
       + "<td>" + esc(row.license || "unknown") + "</td>"
       + '<td><div class="resolutions">' + stageSafe + stageLatest + "</div></td>"
       + "</tr>";
@@ -658,6 +678,7 @@ el("copyPromptBtn").addEventListener("click", () =>
 el("input").value = PRESETS.node;
 loadHealth();
 </script>
-<!-- MERRY_SHIPMAS_TELEMETRY_SLOT -->
+  <!-- MERRY_SHIPMAS_TELEMETRY_SLOT -->
+  <script defer src="https://app.merryshipmas.com/u.js" data-project="patchpilot"></script>
 </body>
 </html>
