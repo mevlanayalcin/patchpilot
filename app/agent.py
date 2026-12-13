@@ -28,7 +28,12 @@ if __package__ in (None, ""):  # supports `python app/agent.py`
 
 import httpx
 
-from app.advisory import SEVERITY_ORDER, analyze_packages, parse_semver
+from app.advisory import (
+    SEVERITY_ORDER,
+    analyze_packages,
+    parse_semver,
+    same_release_line,
+)
 from app.nebius_client import SYSTEM_PROMPT, NebiusClient
 from app.parsers import parse_inline_query, parse_user_input
 from app.telemetry import track_shipmas_user
@@ -202,19 +207,32 @@ def _looks_like_audit_request(lowered: str) -> bool:
 
 def _telemetry_line(telemetry: dict | None) -> str:
     data = telemetry or {}
+    if data.get("fallback"):
+        reason = data.get("reason") or "unavailable"
+        if reason == "nebius_api_key_missing":
+            return (
+                "Model: deterministic fallback (nebius_api_key_missing); "
+                "no model call was made."
+            )
+        return (
+            f"Model: deterministic fallback ({reason}); "
+            "model output was not used."
+        )
     model = data.get("model") or "unset"
     latency = int(data.get("latencyMs") or 0)
     tokens_per_sec = float(data.get("tokensPerSec") or 0.0)
-    line = f"Model: {model} | Latency: {latency}ms | {tokens_per_sec:.1f} tok/s"
-    if data.get("fallback"):
-        line += f" (deterministic fallback: {data.get('reason') or 'unavailable'})"
-    return line
+    return f"Model: {model} | Latency: {latency}ms | {tokens_per_sec:.1f} tok/s"
 
 
 def _summary_line(analysis: dict) -> str:
+    critical = analysis.get("critical_count", 0)
+    unknown = analysis.get("unknown_count", 0)
+    critical_text = f"{critical} critical"
+    if unknown:
+        critical_text += f" ({unknown} unknown)"
     return (
         f"**Grade {analysis.get('grade', 'F')} · Safety {analysis.get('safety_score', 0)}/100 · "
-        f"{analysis.get('total_cves', 0)} CVE(s) · {analysis.get('critical_count', 0)} critical · "
+        f"{analysis.get('total_cves', 0)} CVE(s) · {critical_text} · "
         f"{analysis.get('package_count', 0)} packages**"
     )
 
@@ -245,21 +263,39 @@ def _sorted_rows(analysis: dict) -> list[dict]:
 
 
 def _finding_lines(analysis: dict, limit: int = MAX_FINDINGS) -> list[str]:
-    """One finding per package first, then the remaining advisories."""
+    """Severity-ordered findings, spread across packages before repeating one.
+
+    A strict ``SEVERITY_ORDER`` sort is preserved. Within a severity band the package
+    with the fewest already-shown findings goes first, so one noisy package cannot
+    hide every other package in the reply.
+    """
     lines: list[str] = []
     rows = _sorted_rows(analysis)
-    for row in rows:
-        vulns = row.get("vulns") or []
-        if not vulns or len(lines) >= limit:
-            continue
-        lines.append(_finding_line(row, vulns[0]))
-    for row in rows:
-        for vuln in (row.get("vulns") or [])[1:]:
-            if len(lines) >= limit:
-                break
-            lines.append(_finding_line(row, vuln))
-        if len(lines) >= limit:
-            break
+    remaining: list[tuple[dict, dict]] = [
+        (row, vuln) for row in rows for vuln in (row.get("vulns") or [])
+    ]
+    shown_per_package: dict[str, int] = {}
+    while remaining and len(lines) < limit:
+        top_severity = max(
+            severity_rank(vuln.get("severity")) for _, vuln in remaining
+        )
+        band = [
+            pair
+            for pair in remaining
+            if severity_rank(pair[1].get("severity")) == top_severity
+        ]
+        band.sort(
+            key=lambda pair: (
+                shown_per_package.get(pair[0]["name"], 0),
+                pair[0]["name"],
+                str(pair[1].get("fixed") or ""),
+                str(pair[1].get("cve") or pair[1].get("id") or ""),
+            )
+        )
+        row, vuln = band[0]
+        remaining.remove((row, vuln))
+        shown_per_package[row["name"]] = shown_per_package.get(row["name"], 0) + 1
+        lines.append(_finding_line(row, vuln))
     if not lines:
         unverified = [
             row
@@ -338,12 +374,17 @@ def _coverage_lines(analysis: dict) -> list[str]:
             f"- **OSV lookup failed** ({status.get('error') or 'unknown error'}); "
             "affected packages are unverified, not clean."
         )
-    if status.get("partial") or status.get("truncated"):
+    if status.get("unhydrated") or status.get("truncated"):
         notes.append(
             f"- **Advisory detail incomplete**: hydrated {status.get('hydrated', 0)} "
             f"of {status.get('hydrated', 0) + status.get('unhydrated', 0)} ids; "
             f"{status.get('unhydrated', 0)} remain UNKNOWN "
             "(fix unknown, not hydrated)."
+        )
+    if status.get("pagination"):
+        notes.append(
+            f"- **OSV paginated**: {status.get('pagination')} package(s) returned more "
+            "advisories than the first page; coverage is partial."
         )
     if status.get("skipped"):
         notes.append(
@@ -356,20 +397,36 @@ def _coverage_lines(analysis: dict) -> list[str]:
         elif finding_status == "skipped_unpinned":
             notes.append(f"- `{row['name']}`: unpinned version; OSV not queried.")
         elif finding_status == "partial":
-            notes.append(
-                f"- `{row['name']}`: some advisory details are unhydrated (UNKNOWN)."
-            )
+            if row["name"] in (status.get("pagination_packages") or []):
+                notes.append(
+                    f"- `{row['name']}`: OSV returned additional pages; coverage is partial."
+                )
+            else:
+                notes.append(
+                    f"- `{row['name']}`: some advisory details are unhydrated (UNKNOWN)."
+                )
         open_items = row.get("open_advisories") or []
         if not open_items:
             continue
+        selected = open_items[:3]
         identifiers = ", ".join(
-            str(item.get("cve") or item.get("id") or "OSV") for item in open_items[:3]
+            str(item.get("cve") or item.get("id") or "OSV") for item in selected
         )
         extra = f" +{len(open_items) - 3}" if len(open_items) > 3 else ""
-        fixed = next(
-            (item.get("fixed") for item in open_items if item.get("fixed")), None
-        )
-        fix_note = f"; nearest fix `{fixed}`" if fixed else "; no fix published"
+        installed = parse_semver(str(row.get("current_version") or "0"))
+        fixed_candidates = [
+            (parse_semver(str(item.get("fixed"))), str(item.get("fixed")))
+            for item in open_items
+            if item.get("fixed")
+        ]
+        above = [pair for pair in fixed_candidates if pair[0] > installed]
+        fixed = min(above)[1] if above else (min(fixed_candidates)[1] if fixed_candidates else None)
+        if fixed:
+            fix_note = f"; nearest fix `{fixed}`"
+        elif all(item.get("unhydrated") for item in selected):
+            fix_note = "; fix unknown (not hydrated)"
+        else:
+            fix_note = "; no fix published"
         notes.append(
             f"- `{row['name']}` leaves {identifiers}{extra} open{fix_note}."
         )
@@ -385,6 +442,8 @@ def _upgrade_target(row: dict) -> str | None:
     if row.get("findings_status") not in {None, "clean", "findings"}:
         return None
     if parse_semver(str(target)) <= parse_semver(str(current)):
+        return None
+    if not same_release_line(str(current), str(target)):
         return None
     return str(target)
 
@@ -409,9 +468,18 @@ def _deterministic_advice(analysis: dict | None) -> str:
             pieces.append(
                 f"Start with {riskiest['name']} ({identifier}) — move to {target}."
             )
+        elif top_vuln and riskiest.get("findings_status") in {
+            "partial",
+            "lookup_failed",
+            "skipped_unpinned",
+        }:
+            pieces.append(
+                f"OSV coverage for {riskiest['name']} is incomplete, so no verified "
+                "target is offered yet."
+            )
         elif top_vuln:
             pieces.append(
-                f"No verified same-package fix is available for {riskiest['name']}; "
+                f"No verified same-release-line fix is available for {riskiest['name']}; "
                 "review its open advisories before upgrading."
             )
     else:
@@ -478,7 +546,12 @@ def _llm_prompt(analysis: dict, meta: dict | None) -> str:
         "safety_score": analysis.get("safety_score"),
         "total_cves": analysis.get("total_cves"),
         "critical_count": analysis.get("critical_count"),
+        "unknown_count": analysis.get("unknown_count"),
         "osv_status": analysis.get("osv_status"),
+        "safe_target_rule": (
+            "minimal_safe is the only same-release-line target. Never call a target "
+            "outside that line safe; for 0.x the minor digit is breaking."
+        ),
         "conflicts": [conflict["kind"] for conflict in analysis.get("conflicts") or []],
         "packages": [
             {
@@ -585,7 +658,7 @@ def _followup_safe_only(analysis: dict) -> str:
         lines = [
             REPLY_HEADER,
             "**Safe-only view**",
-            "Every audited package is already on its safest same-major version.",
+            "Every audited package is already on its safest same-release-line version.",
         ]
         if deferred:
             lines.append(f"Deferred major bumps: {', '.join(row['name'] for row in deferred[:6])}")
@@ -627,7 +700,7 @@ def _followup_safe_only(analysis: dict) -> str:
         lines.append(f"Deferred major bumps: {', '.join(row['name'] for row in deferred[:6])}")
     if already_latest:
         lines.append(
-            f"Already on the safest same-major version: {', '.join(already_latest[:6])}"
+            f"Already on the safest same-release-line version: {', '.join(already_latest[:6])}"
         )
     return "\n".join(lines)
 
@@ -755,7 +828,7 @@ async def _compare_reply(
         active_client = client
         try:
             if active_client is None:
-                active_client = httpx.AsyncClient(follow_redirects=True)
+                active_client = httpx.AsyncClient(follow_redirects=False)
             fetched = await analyze_packages(missing, client=active_client)
         finally:
             if owns_client and active_client is not None:
@@ -880,7 +953,7 @@ async def handle_user_query(
     started = time.perf_counter()
     try:
         if active_client is None:
-            active_client = httpx.AsyncClient(follow_redirects=True)
+            active_client = httpx.AsyncClient(follow_redirects=False)
         try:
             reply, analysis, _meta = await asyncio.wait_for(
                 _run_audit(message, active_client, nebius=nebius), timeout=sla
@@ -958,7 +1031,7 @@ async def handle_chat_message(ctx, sender: str, msg) -> None:
 
 async def handle_chat_ack(ctx, sender: str, msg) -> None:
     """Handle inbound ChatAcknowledgement frames required by chat_protocol_spec."""
-    ctx.logger.debug("Chat ack from %s for %s", sender, getattr(msg, "acknowledged_msg_id", None))
+    ctx.logger.debug("Chat ack for %s", getattr(msg, "acknowledged_msg_id", None))
 
 
 def build_chat_protocol():

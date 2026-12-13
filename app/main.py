@@ -18,18 +18,37 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from app import __version__
-from app.advisory import analyze_packages, detect_conflicts, license_risk, parse_semver
+from app.advisory import (
+    SEVERITY_ORDER,
+    analyze_packages,
+    detect_conflicts,
+    license_risk,
+    parse_semver,
+    same_release_line,
+)
 from app.nebius_client import NebiusClient
-from app.parsers import is_safe_package_name, is_safe_version, parse_user_input
+from app.parsers import (
+    MAX_PACKAGES,
+    is_safe_package_name,
+    is_safe_version,
+    parse_user_input,
+)
 from app.telemetry import telemetry_status
 
 MAX_BODY_BYTES = 64 * 1024
 STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
 INDEX_FILE = STATIC_DIR / "index.html"
-ALLOWED_ORIGINS = [
-    "https://app.shelled.ai",
-    "https://patchpilot.188-42-81-83.sslip.io",
-]
+
+
+def _allowed_origins() -> list[str]:
+    origins = ["https://app.shelled.ai"]
+    public = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    if public:
+        origins.append(public)
+    return origins
+
+
+ALLOWED_ORIGINS = _allowed_origins()
 
 app = FastAPI(title="PatchPilot", version=__version__)
 app.add_middleware(
@@ -140,8 +159,8 @@ def _fallback_advisory(report: dict) -> str:
     riskiest = max(
         rows,
         key=lambda row: (
+            SEVERITY_ORDER.get(str(row.get("severity") or "CLEAN").upper(), 0),
             len(row.get("vulns") or []),
-            row.get("severity") or "CLEAN",
         ),
     )
     unverified = [
@@ -149,6 +168,11 @@ def _fallback_advisory(report: dict) -> str:
         for row in rows
         if row.get("findings_status") not in {None, "clean", "findings"}
     ]
+    critical = report.get("critical_count", 0)
+    unknown = report.get("unknown_count", 0)
+    critical_text = f"{critical} critical"
+    if unknown:
+        critical_text += f", {unknown} unknown"
     if report.get("total_cves"):
         target = riskiest.get("minimal_safe_version")
         current = riskiest.get("current_version")
@@ -159,17 +183,29 @@ def _fallback_advisory(report: dict) -> str:
             and current != "*"
             and riskiest.get("findings_status") in {None, "clean", "findings"}
             and parse_semver(str(target)) > parse_semver(str(current))
+            and same_release_line(str(current), str(target))
         )
         if verified:
             return (
                 f"{report['total_cves']} known vulnerabilities across {len(rows)} packages "
-                f"({report.get('critical_count', 0)} critical). Patch {riskiest['name']} to "
+                f"({critical_text}). Patch {riskiest['name']} to "
                 f"{target} first, then re-run the audit."
+            )
+        if riskiest.get("findings_status") in {
+            "partial",
+            "lookup_failed",
+            "skipped_unpinned",
+        }:
+            return (
+                f"{report['total_cves']} known vulnerabilities across {len(rows)} packages "
+                f"({critical_text}). OSV coverage for "
+                f"{riskiest['name']} is incomplete, so no verified target is offered yet."
             )
         return (
             f"{report['total_cves']} known vulnerabilities across {len(rows)} packages "
-            f"({report.get('critical_count', 0)} critical). No verified fix is available "
-            f"for {riskiest['name']}; review its open advisories before upgrading."
+            f"({critical_text}). No verified same-line fix "
+            f"is available for {riskiest['name']}; review its open advisories before "
+            "upgrading."
         )
     if unverified:
         return (
@@ -191,6 +227,7 @@ def _advisory_prompt(report: dict, meta: dict) -> str:
         "safety_score": report.get("safety_score"),
         "total_cves": report.get("total_cves"),
         "critical_count": report.get("critical_count"),
+        "unknown_count": report.get("unknown_count"),
         "osv_status": report.get("osv_status"),
         "conflicts": [item.get("kind") for item in report.get("conflicts") or []],
         "packages": [
@@ -237,7 +274,13 @@ def _normalize_analysis_row(raw: dict[str, Any]) -> dict:
     name = str(raw.get("name") or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail="every package needs a name")
-    ecosystem = raw.get("ecosystem") if raw.get("ecosystem") in {"npm", "pypi"} else "npm"
+    raw_ecosystem = raw.get("ecosystem")
+    if raw_ecosystem is None:
+        ecosystem = "npm"
+    elif isinstance(raw_ecosystem, str) and raw_ecosystem in {"npm", "pypi"}:
+        ecosystem = raw_ecosystem
+    else:
+        raise HTTPException(status_code=400, detail="ecosystem must be 'npm' or 'pypi'")
     if not is_safe_package_name(name, ecosystem):
         raise HTTPException(status_code=400, detail=f"unsafe package name: {name!r}")
     current = _safe_version(
@@ -250,6 +293,13 @@ def _normalize_analysis_row(raw: dict[str, Any]) -> dict:
         latest = None
     minimal = _safe_version(raw.get("minimal_safe_version") or current, "minimal_safe_version")
     license_name = raw.get("license") if isinstance(raw.get("license"), str) else None
+    findings_status = raw.get("findings_status")
+    if findings_status is not None and (
+        not isinstance(findings_status, str)
+        or findings_status
+        not in {"clean", "findings", "partial", "lookup_failed", "skipped_unpinned"}
+    ):
+        raise HTTPException(status_code=400, detail="invalid findings_status")
     return {
         "name": name,
         "ecosystem": ecosystem,
@@ -262,8 +312,10 @@ def _normalize_analysis_row(raw: dict[str, Any]) -> dict:
         "deprecated": raw.get("deprecated"),
         "vulns": raw.get("vulns") or [],
         "severity": raw.get("severity") or "CLEAN",
+        "findings_status": findings_status,
         "alternative": _normalize_alternative(raw.get("alternative")),
         "peer_typescript": raw.get("peer_typescript"),
+        "peer_typescript_latest": raw.get("peer_typescript_latest"),
     }
 
 
@@ -288,31 +340,47 @@ def _swap_command(ecosystem: str, old: str, new: str) -> str:
 
 
 def _resolved_commands(rows: list[dict], staged: dict[str, str]) -> dict:
+    """Commands for the staging cart plus verified same-release-line defaults.
+
+    Unstaged rows are emitted only when their advisory coverage is verified and their
+    target is strictly above the installed version on the same release line (same minor for 0.x). Explicitly staged
+    versions always win, but wildcard targets are never turned into a pin.
+    """
     per_package: list[dict] = []
     npm: list[str] = []
     pypi: list[str] = []
     for row in sorted(rows, key=lambda item: item["name"]):
-        target = staged.get(row["name"]) or row.get("minimal_safe_version") or row["current_version"]
-        target = str(target).strip()
-        if not target or target == "*":
-            command = (
-                f"npm install {row['name']}"
-                if row["ecosystem"] == "npm"
-                else f"pip install {row['name']}"
-            )
-            token = row["name"]
-        elif row["ecosystem"] == "npm":
+        current = str(row.get("current_version") or "").strip()
+        explicit = str(staged.get(row["name"]) or "").strip()
+        if explicit:
+            target = explicit
+        else:
+            target = str(row.get("minimal_safe_version") or "").strip()
+            status = row.get("findings_status")
+            if status is not None and not isinstance(status, str):
+                continue
+            if status not in {None, "clean", "findings"}:
+                continue
+            if not target or target == "*" or not is_safe_version(target):
+                continue
+            if not current or current == "*" or not is_safe_version(current):
+                continue
+            if parse_semver(target) <= parse_semver(current):
+                continue
+            if not same_release_line(current, target):
+                continue
+        if not target or target == "*" or not is_safe_version(target):
+            continue
+        if row["ecosystem"] == "npm":
             command = f"npm install {row['name']}@{target}"
             token = f"{row['name']}@{target}"
+            npm.append(token)
         else:
             command = f"pip install {row['name']}=={target}"
             token = f"{row['name']}=={target}"
-        if row["ecosystem"] == "npm":
-            npm.append(token)
-        else:
             pypi.append(token)
         per_package.append(
-            {"name": row["name"], "target_version": target or "*", "command": command}
+            {"name": row["name"], "target_version": target, "command": command}
         )
     return {
         "npm": f"npm install {' '.join(npm)}" if npm else "",
@@ -343,6 +411,7 @@ async def health() -> dict:
         "public_base_url": (os.getenv("PUBLIC_BASE_URL") or "").strip(),
         "nebius_configured": nebius.configured,
         "nebius_model": nebius.model,
+        "max_packages": MAX_PACKAGES,
         "shipmas_telemetry": telemetry_status()["enabled"],
     }
 
@@ -357,8 +426,13 @@ async def audit(request: Request) -> dict:
     if not body.input.strip():
         raise HTTPException(status_code=400, detail="input is required")
 
-    async with httpx.AsyncClient(follow_redirects=True) as client:
+    async with httpx.AsyncClient(follow_redirects=False) as client:
         packages, meta = await parse_user_input(body.input, client)
+        if len(packages) > MAX_PACKAGES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"too many packages: {len(packages)} (max {MAX_PACKAGES})",
+            )
         if not packages:
             return {
                 "ok": False,
@@ -424,18 +498,26 @@ async def simulate_upgrade(request: Request) -> dict:
     conflicts = detect_conflicts(
         active_rows, body.staged, body.zero_breaking, body.block_copyleft
     )
+    resolved_commands = _resolved_commands(active_rows, body.staged)
+    swaps_applied = [
+        {
+            "from": name,
+            "to": swaps[name],
+            "command": _swap_command(by_name[name]["ecosystem"], name, swaps[name]),
+        }
+        for name in swaps
+    ]
+    if conflicts:
+        # A copy-paste command for a plan the engine itself calls conflicting is unsafe,
+        # including a swap that is otherwise valid on its own.
+        resolved_commands = {"npm": "", "pypi": "", "per_package": []}
+        swaps_applied = [{**item, "command": ""} for item in swaps_applied]
     return {
         "conflicts": conflicts,
-        "resolved_commands": _resolved_commands(active_rows, body.staged),
+        "resolved_commands": resolved_commands,
+        "commands_suppressed": bool(conflicts),
         "swaps": swaps,
-        "swaps_applied": [
-            {
-                "from": name,
-                "to": swaps[name],
-                "command": _swap_command(by_name[name]["ecosystem"], name, swaps[name]),
-            }
-            for name in swaps
-        ],
+        "swaps_applied": swaps_applied,
         "can_apply": not conflicts,
         "staged": body.staged,
     }

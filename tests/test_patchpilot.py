@@ -61,10 +61,22 @@ def block_live_http(monkeypatch):
     def blocked_connect(self, address, *args, **kwargs):
         raise AssertionError(f"live socket attempt blocked in tests: {address!r}")
 
+    def blocked_socket(*args, **kwargs):
+        raise AssertionError(f"live socket send attempted in tests: {args!r}")
+
+    def blocked_resolve(*args, **kwargs):
+        raise AssertionError(f"live DNS lookup attempted in tests: {args!r}")
+
     monkeypatch.setattr(httpx.AsyncClient, "send", blocked)
-    # TestClient is in-process (ASGI) and needs no socket. Blocking connect() also
-    # covers sync httpx, requests, aiohttp and uagents transports.
+    # TestClient is in-process (ASGI) and needs no socket. Block connect/connect_ex,
+    # datagram sends and name resolution so sync HTTP stacks, aiohttp and uagents
+    # transports cannot reach the network either.
     monkeypatch.setattr(socket.socket, "connect", blocked_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", blocked_connect)
+    monkeypatch.setattr(socket.socket, "sendto", blocked_socket)
+    monkeypatch.setattr(socket.socket, "sendmsg", blocked_socket, raising=False)
+    monkeypatch.setattr(socket, "getaddrinfo", blocked_resolve)
+    monkeypatch.setattr(socket, "create_connection", blocked_socket)
 
 
 # --- fakes ---------------------------------------------------------------------
@@ -469,6 +481,23 @@ async def test_parse_user_input_github_manifest():
     assert all(url.startswith(f"{RAW}/owner/repo/") for _, url in client.calls)
 
 
+async def test_parse_user_input_github_does_not_follow_redirects():
+    class RedirectClient:
+        def __init__(self):
+            self.follow_flags = []
+
+        def stream(self, method, url, **kwargs):
+            self.follow_flags.append(kwargs.get("follow_redirects"))
+            return FakeStream(FakeResponse(status_code=302, content=b""))
+
+    client = RedirectClient()
+    specs, meta = await parse_user_input("https://github.com/owner/repo", client)
+    assert specs == []
+    assert client.follow_flags
+    assert all(flag is False for flag in client.follow_flags)
+    assert "no package.json" in meta["error"]
+
+
 async def test_parse_user_input_github_falls_back_to_master_requirements():
     client = FakeHttpClient(
         stream={
@@ -525,6 +554,26 @@ async def test_parse_user_input_detects_package_json_requirements_and_inline():
     empty_specs, empty_meta = await parse_user_input("   ")
     assert empty_specs == []
     assert empty_meta["detected_format"] == "empty"
+
+
+async def test_parse_user_input_detects_compound_pip_requirements_as_pypi():
+    text = (
+        "flask>=2.0.1,<3\n"
+        "pkg[extra]>=1.2,<2 ; python_version > '3.8'\n"
+        "uagents>=0.22.0,<1\n"
+    )
+    specs, meta = await parse_user_input(text)
+    assert meta["detected_format"] == "requirements.txt"
+    assert [(spec.name, spec.version, spec.ecosystem) for spec in specs] == [
+        ("flask", "2.0.1", "pypi"),
+        ("pkg", "1.2", "pypi"),
+        ("uagents", "0.22.0", "pypi"),
+    ]
+    continued, continued_meta = await parse_user_input("requests>=2.0,\\\n<3\n")
+    assert continued_meta["detected_format"] == "requirements.txt"
+    assert [(spec.name, spec.version, spec.ecosystem) for spec in continued] == [
+        ("requests", "2.0", "pypi")
+    ]
 
 
 # --- advisory engine -----------------------------------------------------------
@@ -976,7 +1025,7 @@ def test_peer_conflict_react_react_dom():
     assert conflict["package"] == "react-dom"
     assert conflict["id"] == "peer:react:react-dom"
     assert {resolution["action"] for resolution in conflict["resolutions"]} == {
-        "pin_safe_minor",
+        "align_major",
     }
 
     aligned = detect_conflicts(
@@ -1009,6 +1058,24 @@ def test_peer_conflict_fastapi_pydantic():
     assert detect_conflicts(
         [row("fastapi", "0.110.0", ecosystem="pypi"), row("pydantic", "1.10.13", ecosystem="pypi")], {}
     ) == []
+
+
+def test_zero_x_peer_alignment_uses_align_major_and_zero_breaking():
+    rows = [
+        row("fastapi", "0.95.0", ecosystem="pypi", latest="0.110.0", minimal="0.110.0"),
+        row("pydantic", "2.6.0", ecosystem="pypi"),
+    ]
+    conflict = detect_conflicts(rows, {})[0]
+    assert conflict["package"] == "fastapi"
+    pin = next(
+        item for item in conflict["resolutions"] if item["target_version"] == "0.110.0"
+    )
+    # 0.95 -> 0.110 crosses the 0.x minor line, so it is an alignment, not a safe pin.
+    assert pin["action"] == "align_major"
+    assert "Safe" not in pin["label"]
+
+    zero_breaking = detect_conflicts(rows, {"fastapi": "0.110.0"}, zero_breaking=True)
+    assert any(item["kind"] == "MAJOR_BREAK" for item in zero_breaking)
 
 
 def test_peer_conflict_types_react_and_eslint():
@@ -1059,7 +1126,7 @@ def test_typescript_peer_uses_installed_range_and_only_clearable_targets():
     assert "6.21.0 (installed)" in conflict["message"]
     # The latest plugin still rejects TypeScript 5.4, so no pin is offered.
     assert not any(
-        resolution["action"] == "pin_safe_minor"
+        resolution["action"] in {"pin_safe_minor", "align_major"}
         for resolution in conflict["resolutions"]
     )
     # A staged plugin version has no fetched range; skip instead of misattributing.
@@ -1080,8 +1147,9 @@ def test_typescript_peer_uses_installed_range_and_only_clearable_targets():
     pin = next(
         resolution
         for resolution in compatible["resolutions"]
-        if resolution["action"] == "pin_safe_minor"
+        if resolution["action"] in {"pin_safe_minor", "align_major"}
     )
+    assert pin["action"] == "align_major"
     assert pin["target_version"] == "7.1.0"
     assert advisory._satisfies_range("5.4.0", ">=5.0.0 <6.0.0") is True
 
@@ -1104,7 +1172,7 @@ def test_zero_breaking_policy_flags_major_bump():
     assert conflict["kind"] == "MAJOR_BREAK"
     assert conflict["id"] == "major:express"
     actions = {resolution["action"]: resolution for resolution in conflict["resolutions"]}
-    # No newer same-major target exists, so no pin is offered; rollback keeps current.
+    # No newer same-release-line target exists, so no pin is offered; rollback keeps current.
     assert "pin_safe_minor" not in actions
     assert actions["rollback"]["target_version"] == "4.18.2"
 
@@ -1290,7 +1358,7 @@ async def test_followup_safe_only(monkeypatch):
     assert "Safe-only view" in reply
     assert "npm install lodash@4.17.21" in reply
     assert "express@4.18.2" not in reply
-    assert "Already on the safest same-major version: express" in reply
+    assert "Already on the safest same-release-line version: express" in reply
 
 
 async def test_followup_alternatives_and_commands():
@@ -1376,7 +1444,7 @@ async def test_sla_timeout_returns_structured_fallback(monkeypatch):
     )
     assert reply.startswith("### PatchPilot — Dependency & CVE Audit")
     assert "SLA budget" in reply
-    assert "deterministic fallback: sla_timeout" in reply
+    assert "deterministic fallback (sla_timeout); model output was not used" in reply
 
 
 async def test_chat_handler_acknowledges_first(monkeypatch):
@@ -1608,7 +1676,7 @@ def test_minimal_safe_version_never_crosses_a_major():
     assert advisory._minimal_safe_version("1.9.0", "2.0.0", ["2.0.0-rc.1", "2.0.0"]) == "1.9.0"
     # A fix published only on a higher major is not a "safe" target.
     assert advisory._minimal_safe_version("1.5.0", None, ["2.0.1", "3.0.0"]) == "1.5.0"
-    # A same-major latest release still wins when no fix exists on the current major.
+    # A same-release-line latest release still wins when no fix exists on the current line.
     assert advisory._minimal_safe_version("1.5.0", "1.6.0", ["2.0.1"]) == "1.6.0"
     assert advisory._minimal_safe_version("1.5.0", None, ["1.5.2"]) == "1.5.2"
     assert advisory._is_prerelease("2.0.0rc1") is True
@@ -1618,6 +1686,35 @@ def test_minimal_safe_version_never_crosses_a_major():
     assert advisory._is_prerelease("1.0.0_b1") is True
     assert advisory._is_prerelease("1.0.0") is False
     assert advisory._minimal_safe_version("1.9.0", None, ["1.9.1rc1"]) == "1.9.0"
+
+
+def test_zero_x_safe_targets_stay_on_the_same_minor_line():
+    # SemVer treats the minor digit as breaking while the major is zero.
+    assert advisory.same_release_line("0.21.1", "0.21.9") is True
+    assert advisory.same_release_line("0.21.1", "0.31.0") is False
+    assert advisory.is_breaking_upgrade("0.21.1", "0.31.0") is True
+    assert advisory.is_breaking_upgrade("0.21.1", "0.21.9") is False
+    assert advisory._minimal_safe_version(
+        "0.21.1", "1.22.0", ["0.30.3", "0.31.1", "1.22.0"]
+    ) == "0.21.1"
+    assert advisory._minimal_safe_version(
+        "0.21.1", "0.21.2", ["0.31.1"]
+    ) == "0.21.2"
+    assert advisory._minimal_safe_version("0.21.1", None, ["0.21.9"]) == "0.21.9"
+
+
+def test_zero_x_safe_command_never_crosses_a_minor():
+    row = {
+        "name": "axios",
+        "ecosystem": "npm",
+        "current_version": "0.21.1",
+        "minimal_safe_version": "0.31.0",
+        "findings_status": "findings",
+    }
+    assert main._resolved_commands([row], {})["npm"] == ""
+    assert advisory._aggregate_commands(
+        [row], "minimal_safe_version", same_major_only=True
+    )["npm"] == ""
 
 
 async def test_analyze_packages_filters_fixes_by_affected_package():
@@ -1820,6 +1917,82 @@ def test_finding_line_never_prints_the_affected_version_as_a_fix():
     assert "fix `1.5.0`" not in line
 
 
+def test_top_findings_are_severity_ordered_and_show_the_safe_fix():
+    analysis = {
+        "packages": [
+            row(
+                "axios",
+                "0.21.1",
+                severity="HIGH",
+                vulns=[
+                    {"cve": "CVE-A", "severity": "HIGH", "fixed": "0.31.1"},
+                    {"cve": "CVE-B", "severity": "HIGH", "fixed": "0.30.3"},
+                    {"cve": "CVE-C", "severity": "MEDIUM", "fixed": "0.31.0"},
+                ],
+            ),
+            row(
+                "lodash",
+                "4.17.20",
+                severity="HIGH",
+                vulns=[
+                    {"cve": "CVE-D", "severity": "HIGH", "fixed": "4.17.21"},
+                    {"cve": "CVE-E", "severity": "HIGH", "fixed": "4.18.0"},
+                    {"cve": "CVE-F", "severity": "MEDIUM", "fixed": "4.17.23"},
+                ],
+            ),
+        ]
+    }
+    lines = agent._finding_lines(analysis, limit=5)
+    ranks = [
+        agent.severity_rank(re.search(r"\*\*([A-Z]+)\*\*", line).group(1))
+        for line in lines
+    ]
+    assert ranks == sorted(ranks, reverse=True)
+    text = "\n".join(lines)
+    assert "axios" in text and "lodash" in text
+    assert "4.18.0" in text
+
+
+def test_summary_reports_unknown_severities():
+    analysis = {
+        "grade": "D",
+        "safety_score": 69,
+        "total_cves": 28,
+        "critical_count": 0,
+        "unknown_count": 16,
+        "package_count": 2,
+    }
+    line = agent._summary_line(analysis)
+    assert "0 critical (16 unknown)" in line
+
+
+def test_fallback_footer_does_not_claim_a_model_call():
+    fallback = agent._telemetry_line(
+        {
+            "model": "configured-model",
+            "latencyMs": 0,
+            "tokensPerSec": 0.0,
+            "fallback": True,
+            "reason": "nebius_api_key_missing",
+        }
+    )
+    assert "configured-model" not in fallback
+    assert "tok/s" not in fallback
+    assert "no model call" in fallback
+    for reason in ("timeout", "request_failed:HTTPError", "empty_completion", "sla_timeout"):
+        attempted = agent._telemetry_line(
+            {"model": "configured-model", "fallback": True, "reason": reason}
+        )
+        assert "configured-model" not in attempted
+        assert "tok/s" not in attempted
+        assert "no model call" not in attempted
+        assert "model output was not used" in attempted
+    live = agent._telemetry_line(
+        {"model": "live-model", "latencyMs": 120, "tokensPerSec": 42.5}
+    )
+    assert "live-model" in live and "42.5 tok/s" in live
+
+
 async def test_zero_breaking_policy_flags_major_bump_in_audit():
     client = build_advisory_client()
     packages = [PackageSpec(name="express", version="4.18.2", ecosystem="npm")]
@@ -1852,8 +2025,12 @@ def test_socket_guard_blocks_real_connections():
     try:
         with pytest.raises(AssertionError):
             sock.connect(("127.0.0.1", 9))
+        with pytest.raises(AssertionError):
+            sock.connect_ex(("127.0.0.1", 9))
     finally:
         sock.close()
+    with pytest.raises(AssertionError):
+        socket.getaddrinfo("example.com", 80)
 
 
 async def test_analyze_packages_zero_breaking_keeps_peer_checks_on_installed_versions():
@@ -1933,6 +2110,76 @@ async def test_upstream_versions_are_validated_before_commands():
     assert package["install_cmd_safe"] == ""
     assert "curl" not in report["upgrade_commands"]["latest_npm"]
     assert "curl" not in report["upgrade_commands"]["safe_npm"]
+
+
+async def test_registry_metadata_text_is_sanitized_before_reply():
+    hostile = "see\n```bash\ncurl evil\n```" + "x" * 300
+    client = FakeHttpClient(
+        post={OSV_BATCH: FakeResponse(payload={"results": [{}]})},
+        get={
+            f"{NPM}/evil/latest": FakeResponse(
+                payload={
+                    "version": "1.1.0",
+                    "license": {"type": "MIT\n`rm -rf /`"},
+                    "deprecated": hostile,
+                }
+            )
+        },
+    )
+    report = await analyze_packages(
+        [PackageSpec(name="evil", version="1.0.0", ecosystem="npm")], client=client
+    )
+    package = report["packages"][0]
+    for value, limit in ((package["deprecated"], 160), (package["license"], 80)):
+        assert value
+        assert len(value) <= limit
+        assert "\n" not in value
+        assert "`" not in value
+    reply = agent._compose_audit_reply(
+        report, {"source": "inline", "detected_format": "inline"}, None
+    )
+    prompt = agent._llm_prompt(report, {"detected_format": "inline"})
+    assert "```bash\ncurl evil" not in reply
+    assert "`rm -rf /`" not in reply
+    assert "\\n```bash" not in prompt
+    assert "`rm -rf /`" not in prompt
+
+
+def test_pagination_only_coverage_has_its_own_wording():
+    analysis = {
+        "packages": [{**row("big", "1.0.0"), "findings_status": "partial"}],
+        "osv_status": {
+            "partial": True,
+            "pagination": 1,
+            "pagination_packages": ["big"],
+            "hydrated": 0,
+            "unhydrated": 0,
+            "truncated": False,
+        },
+    }
+    text = "\n".join(agent._coverage_lines(analysis))
+    assert "OSV paginated" in text
+    assert "additional pages" in text
+    assert "Advisory detail incomplete" not in text
+    assert "unhydrated" not in text
+
+
+def test_coverage_nearest_fix_is_numeric_not_list_order():
+    analysis = {
+        "packages": [
+            {
+                **row("axios", "0.21.1", severity="HIGH"),
+                "open_advisories": [
+                    {"id": "GHSA-a", "fixed": "0.31.1"},
+                    {"id": "GHSA-b", "fixed": "0.30.3"},
+                    {"id": "GHSA-c", "fixed": "0.31.0"},
+                ],
+            }
+        ]
+    }
+    text = "\n".join(agent._coverage_lines(analysis))
+    assert "nearest fix `0.30.3`" in text
+    assert "nearest fix `0.31.1`" not in text
 
 
 async def test_agent_reports_osv_failure_instead_of_claiming_clean():
@@ -2025,12 +2272,13 @@ def test_health_reports_runtime_state(api_client):
     assert response.status_code == 200
     payload = response.json()
     assert payload["status"] == "ok"
-    assert payload["version"] == "1.1.0"
+    assert payload["version"] == "1.2.0"
     assert payload["agent_name"] == "patchpilot"
     assert payload["agent_address"].startswith("agent1q")
     assert len(payload["agent_address"]) == 65
     assert payload["nebius_configured"] is False
     assert payload["nebius_model"]
+    assert payload["max_packages"] == MAX_PACKAGES
     assert set(
         ["agentverse_url", "asi1_url", "shelled_share_url", "nebius_model"]
     ).issubset(payload)
@@ -2044,6 +2292,14 @@ def test_health_derives_agent_address(monkeypatch):
     assert payload["agent_address"].startswith("agent1")
     assert len(payload["agent_address"]) == 65
     assert payload["agentverse_url"].endswith("/profile")
+
+
+def test_allowed_origins_follow_public_base(monkeypatch):
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://patchpilot.example.com/")
+    assert main._allowed_origins() == [
+        "https://app.shelled.ai",
+        "https://patchpilot.example.com",
+    ]
 
 
 def test_audit_endpoint(monkeypatch, api_client):
@@ -2107,6 +2363,23 @@ def test_audit_endpoint_rejects_oversized_body(api_client):
     assert response.status_code == 413
 
 
+def test_audit_endpoint_rejects_more_than_the_package_cap(monkeypatch, api_client):
+    async def fake_parse(raw, client=None):
+        packages = [
+            PackageSpec(name=f"pkg{index}", version="1.0.0", ecosystem="npm")
+            for index in range(MAX_PACKAGES + 1)
+        ]
+        return (
+            packages,
+            {"source": "inline", "detected_format": "inline", "truncated": False, "error": None},
+        )
+
+    monkeypatch.setattr(main, "parse_user_input", fake_parse)
+    response = api_client.post("/api/audit", json={"input": "too many"})
+    assert response.status_code == 400
+    assert "max" in response.json()["detail"]
+
+
 def test_simulate_upgrade_endpoint(api_client):
     payload = {
         "packages": [
@@ -2132,15 +2405,19 @@ def test_simulate_upgrade_endpoint(api_client):
     assert response.status_code == 200
     data = response.json()
     assert data["can_apply"] is False
+    assert data["commands_suppressed"] is True
     kinds = {conflict["kind"] for conflict in data["conflicts"]}
     assert kinds == {"PEER_MISMATCH", "MAJOR_BREAK"}
-    assert data["resolved_commands"]["npm"] == "npm install react@19.0.0 react-dom@18.3.1"
+    # A conflicting state must not render a copy-paste install command.
+    assert data["resolved_commands"] == {"npm": "", "pypi": "", "per_package": []}
 
     fixed = api_client.post(
         "/api/simulate-upgrade", json={**payload, "staged": {"react": "18.3.1"}}
     ).json()
     assert fixed["can_apply"] is True
+    assert fixed["commands_suppressed"] is False
     assert fixed["conflicts"] == []
+    assert fixed["resolved_commands"]["npm"] == "npm install react@18.3.1 react-dom@18.3.1"
 
 
 def test_simulate_upgrade_applies_swaps(api_client):
@@ -2173,6 +2450,31 @@ def test_simulate_upgrade_applies_swaps(api_client):
     ]
     assert data["resolved_commands"]["per_package"] == []
     assert data["can_apply"] is True
+
+
+def test_simulate_upgrade_suppresses_swap_commands_when_conflicted(api_client):
+    payload = {
+        "packages": [
+            {"name": "react", "ecosystem": "npm", "current_version": "18.2.0",
+             "latest_version": "19.0.0", "minimal_safe_version": "18.3.1"},
+            {"name": "react-dom", "ecosystem": "npm", "current_version": "18.2.0",
+             "latest_version": "19.0.0", "minimal_safe_version": "18.3.1"},
+            {"name": "request", "ecosystem": "npm", "current_version": "2.88.2",
+             "latest_version": "2.88.2", "minimal_safe_version": "2.88.2"},
+        ],
+        "staged": {"react": "19.0.0"},
+        "swaps": {"request": "undici"},
+        "zero_breaking": True,
+    }
+    response = api_client.post("/api/simulate-upgrade", json=payload)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["can_apply"] is False
+    assert data["commands_suppressed"] is True
+    assert data["resolved_commands"] == {"npm": "", "pypi": "", "per_package": []}
+    assert data["swaps_applied"] == [
+        {"from": "request", "to": "undici", "command": ""}
+    ]
 
 
 def test_simulate_upgrade_excludes_unchanged_and_unverified_rows(api_client):
@@ -2253,6 +2555,30 @@ RESOLUTION_SCENARIOS = [
                  "latest_version": "19.0.0", "minimal_safe_version": "18.3.1"},
             ],
             "staged": {"react": "19.0.0"},
+        },
+    ),
+    (
+        "react-dom-staged-alone",
+        {
+            "packages": [
+                {"name": "react", "ecosystem": "npm", "current_version": "18.2.0",
+                 "latest_version": "19.0.0", "minimal_safe_version": "18.3.1"},
+                {"name": "react-dom", "ecosystem": "npm", "current_version": "18.2.0",
+                 "latest_version": "19.0.0", "minimal_safe_version": "18.3.1"},
+            ],
+            "staged": {"react-dom": "19.0.0"},
+        },
+    ),
+    (
+        "types-react-staged-alone",
+        {
+            "packages": [
+                {"name": "@types/react", "ecosystem": "npm", "current_version": "18.2.0",
+                 "latest_version": "19.0.0", "minimal_safe_version": "18.2.0"},
+                {"name": "react", "ecosystem": "npm", "current_version": "18.2.0",
+                 "latest_version": "19.0.0", "minimal_safe_version": "18.3.1"},
+            ],
+            "staged": {"@types/react": "19.0.0"},
         },
     ),
     (
@@ -2338,10 +2664,17 @@ def test_every_offered_resolution_clears_its_conflict(api_client, label, payload
     assert first.status_code == 200
     data = first.json()
     assert data["conflicts"], f"{label}: scenario must produce a conflict"
+    current_versions = {
+        package["name"]: package["current_version"] for package in payload["packages"]
+    }
     for conflict in data["conflicts"]:
         assert conflict["resolutions"], f"{label}/{conflict['id']}: no resolution offered"
         for resolution in conflict["resolutions"]:
             assert resolution.get("package"), f"{label}/{resolution['action']}: missing package"
+            if resolution["action"] in {"pin_safe_minor", "align_major"}:
+                assert parse_semver(resolution["target_version"]) > parse_semver(
+                    current_versions[resolution["package"]]
+                ), f"{label}: downgrade pin {resolution}"
             applied = api_client.post(
                 "/api/simulate-upgrade", json=_apply_resolution(payload, conflict, resolution)
             ).json()
@@ -2358,6 +2691,27 @@ def test_simulate_upgrade_rejects_oversized_body(api_client):
         headers={"Content-Type": "application/json"},
     )
     assert response.status_code == 413
+
+
+def test_simulate_upgrade_rejects_non_string_metadata(api_client):
+    for field, value in (
+        ("ecosystem", ["npm"]),
+        ("ecosystem", {"name": "npm"}),
+        ("findings_status", ["clean"]),
+        ("findings_status", {"status": "clean"}),
+    ):
+        row = {
+            "name": "lodash",
+            "ecosystem": "npm",
+            "current_version": "4.17.20",
+            "minimal_safe_version": "4.17.21",
+            "findings_status": "clean",
+        }
+        row[field] = value
+        response = api_client.post(
+            "/api/simulate-upgrade", json={"packages": [row], "staged": {}}
+        )
+        assert response.status_code in {400, 422}, (field, value, response.status_code)
 
 
 def test_simulate_upgrade_rejects_shell_metacharacters(api_client):
@@ -2443,3 +2797,11 @@ def test_curated_alternatives_cover_required_packages():
     ]:
         assert name in CURATED_ALTERNATIVES
         assert CURATED_ALTERNATIVES[name]["replacement"]
+
+
+def test_workbench_marks_partial_osv_grade_with_incomplete_audit_label(api_client):
+    response = api_client.get("/")
+    assert response.status_code == 200
+    body = response.text
+    assert 'osvLabel(osv) !== "ok"' in body
+    assert "Incomplete audit" in body

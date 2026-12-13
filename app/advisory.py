@@ -127,25 +127,60 @@ def parse_semver(version: str) -> tuple[int, int, int]:
     return (parts[0], parts[1], parts[2])
 
 
+def same_release_line(current: str, target: str) -> bool:
+    """Whether ``target`` stays on the non-breaking release line of ``current``.
+
+    SemVer treats the minor digit as breaking while the major is zero, so
+    ``0.21.1 -> 0.21.9`` is a safe patch move while ``0.21.1 -> 0.31.0`` is a
+    breaking move. Above zero the major digit is the boundary.
+    """
+    current_triple = parse_semver(current)
+    target_triple = parse_semver(target)
+    if current_triple[0] != target_triple[0]:
+        return False
+    if current_triple[0] == 0:
+        return current_triple[1] == target_triple[1]
+    return True
+
+
+def is_breaking_upgrade(current: str, target: str) -> bool:
+    """A strictly newer target that leaves the current release line."""
+    return parse_semver(target) > parse_semver(current) and not same_release_line(
+        current, target
+    )
+
+
+def _sanitize_registry_text(raw: object, limit: int) -> str | None:
+    """Neutralise publisher-controlled text before it reaches markdown or an LLM."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.replace("`", "")
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    text = " ".join(text.split())
+    if not text:
+        return None
+    return text[:limit]
+
+
 def _normalize_license(raw: object) -> str | None:
     if isinstance(raw, dict):
         for key in ("type", "name", "license"):
-            value = raw.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
+            value = _sanitize_registry_text(raw.get(key), 80)
+            if value:
+                return value
         return None
     if isinstance(raw, str):
-        value = raw.strip()
+        value = _sanitize_registry_text(raw, 80)
         if not value or value.upper() in {"UNKNOWN", "NONE", "NOASSERTION"}:
             return None
-        return value.splitlines()[0].strip()[:80]
+        return value
     return None
 
 
 def _classifier_license(classifiers: list[str]) -> str | None:
     for classifier in classifiers:
         if isinstance(classifier, str) and classifier.startswith("License ::"):
-            tail = classifier.split("::")[-1].strip()
+            tail = _sanitize_registry_text(classifier.split("::")[-1], 80)
             if tail and tail.lower() not in {"osi approved", "other/proprietary license"}:
                 return tail
     return None
@@ -293,12 +328,21 @@ def _range_applies(record: dict, current: tuple[int, int, int]) -> bool:
     return True
 
 
+def _normalized_package_name(name: str, ecosystem: str) -> str:
+    """PEP 503 normalization for PyPI names; npm names are only case-folded."""
+    text = str(name or "").strip().lower()
+    if str(ecosystem or "").lower() == "pypi":
+        return re.sub(r"[-_.]+", "-", text)
+    return text
+
+
 def _package_matches(record: dict, package_name: str, ecosystem: str) -> bool:
-    record_name = str(record.get("package_name") or "").lower()
-    record_ecosystem = str(record.get("ecosystem") or "").lower()
-    if record_name and record_name != package_name.lower():
+    record_ecosystem = str(record.get("ecosystem") or ecosystem or "").lower()
+    record_name = _normalized_package_name(record.get("package_name") or "", record_ecosystem)
+    wanted = _normalized_package_name(package_name, record_ecosystem)
+    if record_name and record_name != wanted:
         return False
-    if record_ecosystem and record_ecosystem != ecosystem.lower():
+    if record_ecosystem and ecosystem and record_ecosystem != ecosystem.lower():
         return False
     return True
 
@@ -388,8 +432,8 @@ def _unhydrated_finding(vuln_id: str) -> dict:
         "cve": None,
         "severity": "UNKNOWN",
         "summary": (
-            "Advisory detail not hydrated (top-12 detail cap); treat as unverified, "
-            "not clean."
+            "Advisory detail not hydrated (detail-fetch budget or failed detail call); "
+            "treat as unverified, not clean."
         ),
         "fixed": None,
         "ranges": [],
@@ -421,6 +465,8 @@ async def query_osv_batch(
         "unhydrated": 0,
         "truncated": False,
         "partial": False,
+        "pagination": 0,
+        "pagination_packages": [],
         "mismatched": False,
         "detail_limit": MAX_VULN_DETAILS,
     }
@@ -482,15 +528,23 @@ async def query_osv_batch(
     per_package_ids: dict[tuple[str, str], list[str]] = {
         (pkg.name, pkg.ecosystem): [] for pkg in queried
     }
+    paginated: list[str] = []
     for pkg, entry in zip(queried, batch_results):
         ids: list[str] = []
         if isinstance(entry, dict):
+            if entry.get("next_page_token"):
+                # OSV returned only the first page; treat the coverage as partial
+                # instead of presenting the page as the complete advisory set.
+                if pkg.name not in paginated:
+                    paginated.append(pkg.name)
             for vuln in entry.get("vulns") or []:
                 if isinstance(vuln, dict):
                     vuln_id = vuln.get("id")
                     if isinstance(vuln_id, str) and vuln_id and vuln_id not in ids:
                         ids.append(vuln_id)
         per_package_ids[(pkg.name, pkg.ecosystem)] = ids
+    stats["pagination"] = len(paginated)
+    stats["pagination_packages"] = list(paginated)
 
     # Round-robin so one noisy package cannot consume the whole detail budget.
     ordered_ids: list[str] = []
@@ -521,7 +575,7 @@ async def query_osv_batch(
     stats["hydrated"] = len(hydrated)
     stats["unhydrated"] = len(ordered_ids) - len(hydrated)
     stats["truncated"] = len(ordered_ids) > MAX_VULN_DETAILS
-    stats["partial"] = stats["unhydrated"] > 0
+    stats["partial"] = stats["unhydrated"] > 0 or stats["pagination"] > 0
 
     for key, ids in per_package_ids.items():
         results[key] = [
@@ -554,8 +608,20 @@ async def fetch_registry_meta(pkg: PackageSpec, client: httpx.AsyncClient) -> di
             data = response.json()
             if not isinstance(data, dict):
                 return _registry_fallback(pkg, "malformed registry response")
-            deprecated = data.get("deprecated")
+            raw_deprecated = data.get("deprecated")
+            if raw_deprecated is True:
+                deprecated = "deprecated"
+            else:
+                deprecated = _sanitize_registry_text(raw_deprecated, 160)
             peer_typescript = None
+            latest_peer_typescript = None
+            latest_peer_block = data.get("peerDependencies")
+            if isinstance(latest_peer_block, dict) and isinstance(
+                latest_peer_block.get("typescript"), str
+            ):
+                latest_peer_typescript = (
+                    _sanitize_registry_text(latest_peer_block["typescript"], 80)
+                )
             if pkg.name.startswith("@typescript-eslint/") and pkg.version not in {"", "*"}:
                 # Peer ranges belong to the installed plugin, not to /latest.
                 version_url = (
@@ -571,25 +637,25 @@ async def fetch_registry_meta(pkg: PackageSpec, client: httpx.AsyncClient) -> di
                             if isinstance(peer_block, dict) and isinstance(
                                 peer_block.get("typescript"), str
                             ):
-                                peer_typescript = peer_block["typescript"].strip() or None
+                                peer_typescript = _sanitize_registry_text(
+                                    peer_block["typescript"], 80
+                                )
                 except Exception:
                     peer_typescript = None
             else:
-                peer_block = data.get("peerDependencies")
-                if isinstance(peer_block, dict) and isinstance(peer_block.get("typescript"), str):
-                    peer_typescript = peer_block["typescript"].strip() or None
+                peer_typescript = latest_peer_typescript
             meta = {
                 "name": pkg.name,
                 "ecosystem": "npm",
                 "latest_version": data.get("version"),
                 "license": _normalize_license(data.get("license")),
-                "deprecated": deprecated.strip() if isinstance(deprecated, str) and deprecated.strip() else (
-                    "deprecated" if deprecated is True else None
-                ),
+                "deprecated": deprecated,
                 "error": None,
             }
             if peer_typescript:
                 meta["peer_typescript"] = peer_typescript
+            if latest_peer_typescript:
+                meta["peer_typescript_latest"] = latest_peer_typescript
             return meta
 
         url = f"{PYPI_REGISTRY_URL}/{quote(pkg.name, safe='')}/json"
@@ -611,7 +677,9 @@ async def fetch_registry_meta(pkg: PackageSpec, client: httpx.AsyncClient) -> di
             deprecated = "release yanked on PyPI"
         for classifier in classifiers:
             if any(marker in classifier.lower() for marker in _DEPRECATED_CLASSIFIER_MARKERS):
-                deprecated = classifier.split("::")[-1].strip() or "deprecated"
+                deprecated = (
+                    _sanitize_registry_text(classifier.split("::")[-1], 160) or "deprecated"
+                )
                 break
         return {
             "name": pkg.name,
@@ -639,15 +707,27 @@ def _install_command(ecosystem: str, name: str, version: str | None) -> str:
 
 
 def _is_prerelease(version: str | None) -> bool:
-    return bool(version and re.search(r"-[0-9A-Za-z]", str(version)))
+    """Detect SemVer (``-rc.1``) and PEP 440 (``2.0.0rc1`` / ``2.0.0.rc1``) pre-releases."""
+    text = str(version or "")
+    if re.search(r"-[0-9A-Za-z]", text):
+        return True
+    return bool(
+        re.search(
+            r"(?:^|[0-9._-])(?:a|b|rc|alpha|beta|pre|preview|dev)[0-9]*$",
+            text,
+            re.IGNORECASE,
+        )
+    )
 
 
 def _minimal_safe_version(current: str, latest: str | None, fixed: list[str]) -> str:
-    """Pick the preferred stable target: same-major fix first, cross-major fallback.
+    """Pick the preferred stable target on the current release line.
 
-    This does not guarantee that every advisory is cleared; findings whose fix lies on
-    another major are reported in ``open_advisories`` instead of being silently dropped.
-    With no advisory, the latest release on the current major wins.
+    A fix published on a higher major (or, for ``0.x``, a higher minor) is
+    deliberately *not* returned here: a "safe" command must never cross a breaking
+    boundary. Those fixes remain visible through ``open_advisories`` and the
+    ``latest_*`` commands. With no same-line advisory fix, the latest release on the
+    current line wins; otherwise the installed version stays.
     """
     if latest and not is_safe_version(str(latest)):
         latest = None
@@ -656,24 +736,41 @@ def _minimal_safe_version(current: str, latest: str | None, fixed: list[str]) ->
         return latest or "*"
     current_triple = parse_semver(current)
     stable = [value for value in fixed if value and not _is_prerelease(value)]
-    candidates = [value for value in stable if parse_semver(value) > current_triple]
-    same_major = [
-        value for value in candidates if parse_semver(value)[0] == current_triple[0]
+    same_line = [
+        value
+        for value in stable
+        if parse_semver(value) > current_triple
+        and same_release_line(current, value)
     ]
-    if same_major:
-        return max(same_major, key=parse_semver)
-    if candidates:
-        # No same-major fix clears everything; take the highest required fix so a
-        # cross-major move actually clears every known advisory on that branch.
-        return max(candidates, key=parse_semver)
+    if same_line:
+        return max(same_line, key=parse_semver)
     if latest and not _is_prerelease(latest):
         latest_triple = parse_semver(latest)
-        if latest_triple > current_triple and latest_triple[0] == current_triple[0]:
+        if latest_triple > current_triple and same_release_line(current, latest):
             return latest
     return current
 
 
-def _aggregate_commands(rows: list[dict], key: str) -> dict[str, str]:
+def _same_major_target(row: dict | None) -> str | None:
+    """A verified target strictly above ``current_version`` on the same release line."""
+    if not row:
+        return None
+    target = str(row.get("minimal_safe_version") or "").strip()
+    current = str(row.get("current_version") or "").strip()
+    if not target or target == "*" or not current or current == "*":
+        return None
+    if not is_safe_version(target) or not is_safe_version(current):
+        return None
+    target_triple = parse_semver(target)
+    current_triple = parse_semver(current)
+    if not same_release_line(current, target) or target_triple <= current_triple:
+        return None
+    return target
+
+
+def _aggregate_commands(
+    rows: list[dict], key: str, *, same_major_only: bool = False
+) -> dict[str, str]:
     npm: list[str] = []
     pypi: list[str] = []
     for row in sorted(rows, key=lambda item: item["name"]):
@@ -684,6 +781,13 @@ def _aggregate_commands(rows: list[dict], key: str) -> dict[str, str]:
             continue
         current = str(row.get("current_version") or "").strip()
         if current and current != "*" and parse_semver(version) <= parse_semver(current):
+            continue
+        if (
+            same_major_only
+            and current
+            and current != "*"
+            and not same_release_line(current, version)
+        ):
             continue
         # Unpinned, failed or partially hydrated rows are unverified: do not put them
         # under a "safe upgrade" command.
@@ -727,15 +831,17 @@ def _analysis_by_name(packages_analysis: list[dict]) -> dict[str, dict]:
 def _pin_resolution(package: str, target: str) -> dict:
     return {
         "action": "pin_safe_minor",
+        "package": package,
         "label": f"Pin {package} to {target or 'the current version'}",
         "target_version": target or "*",
     }
 
 
-def _rollback_resolution(current: str) -> dict:
+def _rollback_resolution(current: str, package: str) -> dict:
     return {
         "action": "rollback",
-        "label": f"Keep {current}" if current and current != "*" else "Keep the current version",
+        "package": package,
+        "label": f"Keep {package} at {current}" if current and current != "*" else f"Keep {package}",
         "target_version": current or "*",
     }
 
@@ -749,17 +855,33 @@ def _swap_resolution(row: dict) -> dict | None:
         return None
     return {
         "action": "swap_alternative",
-        "label": f"Swap to {replacement}",
+        "package": row.get("name"),
+        "label": f"Swap {row.get('name')} to {replacement}",
         "target_version": replacement,
     }
 
 
 def _exact_major_target(row: dict | None, major: int) -> str:
-    """Latest version on ``major``, otherwise ``<major>.0.0``."""
+    """Latest version on ``major``, else the installed version on that major."""
     latest = (row or {}).get("latest_version")
     if latest and parse_semver(latest)[0] == major:
         return latest
+    current = (row or {}).get("current_version")
+    if current and current != "*" and parse_semver(current)[0] == major:
+        return current
     return f"{major}.0.0"
+
+
+def _peer_pin_resolution(package: str, target: str, current: str) -> dict:
+    """Peer alignment may cross a release line; label it so it is never called safe."""
+    if not same_release_line(current, target):
+        return {
+            "action": "align_major",
+            "package": package,
+            "label": f"Align {package} to {target} for peer compatibility",
+            "target_version": target,
+        }
+    return _pin_resolution(package, target)
 
 
 def _at_least_target(row: dict | None, minimum_major: int) -> str:
@@ -913,13 +1035,26 @@ def _peer_conflict(
     current: str,
     target: str,
     row: dict | None = None,
+    rollback: tuple[str, str] | None = None,
 ) -> dict:
-    resolutions = [_pin_resolution(package, target or current)]
+    resolutions: list[dict] = []
+    # Never emit a pin at or below the version that is already installed.
+    if (
+        target
+        and target != "*"
+        and current
+        and current != "*"
+        and parse_semver(target) > parse_semver(current)
+    ):
+        resolutions.append(_peer_pin_resolution(package, target, current))
     if row is not None:
         swap = _swap_resolution(row)
         if swap:
             resolutions.append(swap)
-    resolutions.append(_rollback_resolution(current))
+    if rollback is not None:
+        rollback_package, rollback_current = rollback
+        if rollback_current and rollback_current != "*":
+            resolutions.append(_rollback_resolution(rollback_current, rollback_package))
     return {
         "id": conflict_id,
         "package": package,
@@ -957,6 +1092,15 @@ def detect_conflicts(
         value = effective.get(name) or effective_lower.get(name.lower())
         return value if value and value != "*" else None
 
+    staged_lower = {key.lower(): key for key in (staged_upgrades or {})}
+
+    def staged_rollback(*names: str) -> tuple[str, str] | None:
+        """Roll back the staged package that actually caused this conflict."""
+        for name in names:
+            if name in (staged_upgrades or {}) or name.lower() in staged_lower:
+                return name, current_version(name)
+        return None
+
     react = version("react")
     react_dom = version("react-dom")
     if react and react_dom:
@@ -973,6 +1117,7 @@ def detect_conflicts(
                     current_dom,
                     _exact_major_target(lookup.get("react-dom"), react_major),
                     lookup.get("react-dom"),
+                    staged_rollback("react", "react-dom"),
                 )
             )
 
@@ -990,6 +1135,7 @@ def detect_conflicts(
                     current_version("react"),
                     _at_least_version_target(lookup.get("react"), (18, 2, 0)),
                     lookup.get("react"),
+                    staged_rollback("next", "react"),
                 )
             )
         elif next_major == 14 and react_major >= 19:
@@ -1008,6 +1154,7 @@ def detect_conflicts(
                     current_version("next"),
                     target_next,
                     lookup.get("next"),
+                    staged_rollback("next", "react"),
                 )
             )
 
@@ -1034,6 +1181,7 @@ def detect_conflicts(
                     current_version("fastapi"),
                     target_fastapi,
                     lookup.get("fastapi"),
+                    staged_rollback("fastapi", "pydantic"),
                 )
             )
 
@@ -1049,6 +1197,7 @@ def detect_conflicts(
                     current_version("@types/react"),
                     _exact_major_target(lookup.get("@types/react"), react_major),
                     lookup.get("@types/react"),
+                    staged_rollback("@types/react", "react"),
                 )
             )
 
@@ -1058,6 +1207,15 @@ def detect_conflicts(
             if not name.startswith("@typescript-eslint/") or not value or value == "*":
                 continue
             row = lookup.get(name)
+            installed_plugin = current_version(name)
+            if (
+                installed_plugin in {"", "*"}
+                or clean_version(value) != clean_version(installed_plugin)
+            ):
+                # The stored peer range belongs to the installed plugin. The registry
+                # range for a staged or hypothetical version is unknown here, so we
+                # skip rather than attribute the installed range to another version.
+                continue
             peer_range = (row or {}).get("peer_typescript")
             if not peer_range:
                 # Version majors are unrelated; without the published peer range, do
@@ -1065,18 +1223,46 @@ def detect_conflicts(
                 continue
             satisfies = _satisfies_range(typescript, str(peer_range))
             if satisfies is False:
+                # Only offer resolutions that can actually clear the conflict: a
+                # plugin latest whose published range still accepts this TypeScript
+                # version, or a rollback to the installed TypeScript.
+                resolutions: list[dict] = []
                 latest_plugin = (row or {}).get("latest_version")
-                target_plugin = latest_plugin or current_version(name)
-                conflicts.append(
-                    _peer_conflict(
-                        f"peer:typescript:{name}",
-                        name,
-                        f"{name} {value} declares typescript peer '{peer_range}', which "
-                        f"does not accept typescript {typescript}.",
-                        current_version(name),
-                        target_plugin,
-                        row,
+                latest_peer = (row or {}).get("peer_typescript_latest")
+                if (
+                    latest_plugin
+                    and parse_semver(latest_plugin) > parse_semver(installed_plugin)
+                    and latest_peer
+                    and _satisfies_range(typescript, str(latest_peer)) is True
+                ):
+                    resolutions.append(
+                        _peer_pin_resolution(
+                            name, str(latest_plugin), installed_plugin
+                        )
                     )
+                swap = _swap_resolution(row or {})
+                if swap:
+                    resolutions.append(swap)
+                installed_typescript = current_version("typescript")
+                if (
+                    installed_typescript not in {"", "*"}
+                    and clean_version(typescript) != clean_version(installed_typescript)
+                ):
+                    resolutions.append(_rollback_resolution(installed_typescript, "typescript"))
+                # If nothing verifiable clears it, return the conflict with no
+                # resolution rather than offering a target that would re-trigger it.
+                conflicts.append(
+                    {
+                        "id": f"peer:typescript:{name}",
+                        "package": name,
+                        "kind": "PEER_MISMATCH",
+                        "message": (
+                            f"{name} {installed_plugin} (installed) declares typescript "
+                            f"peer '{peer_range}', which does not accept typescript "
+                            f"{typescript}."
+                        ),
+                        "resolutions": resolutions,
+                    }
                 )
 
     if zero_breaking:
@@ -1088,32 +1274,30 @@ def detect_conflicts(
             row = lookup.get(name.lower())
             if row is None:
                 continue
-            current_version = row.get("current_version") or "*"
-            if current_version == "*":
+            installed_version = row.get("current_version") or "*"
+            if installed_version == "*":
                 continue
             target = clean_version(staged_version)
-            if parse_semver(target)[0] <= parse_semver(current_version)[0]:
+            if not is_breaking_upgrade(installed_version, target):
                 continue
-            safe_version = row.get("minimal_safe_version") or current_version
-            resolutions = [
-                {
-                    "action": "pin_safe_minor",
-                    "label": f"Pin {name} to {safe_version}",
-                    "target_version": safe_version,
-                }
-            ]
+            # Only a strictly newer same-line target is a valid "safe minor" pin.
+            safe_version = _same_major_target(row)
+            resolutions: list[dict] = []
+            if safe_version:
+                resolutions.append(_pin_resolution(name, safe_version))
             swap = _swap_resolution(row)
             if swap:
                 resolutions.append(swap)
-            resolutions.append(_rollback_resolution(current_version))
+            resolutions.append(_rollback_resolution(installed_version, name))
             conflicts.append(
                 {
                     "id": f"major:{name}",
                     "package": name,
                     "kind": "MAJOR_BREAK",
                     "message": (
-                        f"Upgrading {name} to {target} crosses a major boundary from "
-                        f"{current_version} while 'Zero Breaking Changes' is on."
+                        f"Upgrading {name} to {target} crosses a breaking release "
+                        f"boundary from {installed_version} while 'Zero Breaking "
+                        "Changes' is on."
                     ),
                     "resolutions": resolutions,
                 }
@@ -1127,13 +1311,8 @@ def detect_conflicts(
             swap = _swap_resolution(row)
             if swap:
                 resolutions.append(swap)
-            resolutions.append(
-                {
-                    "action": "rollback",
-                    "label": f"Drop or replace {row['name']} ({row.get('license') or 'copyleft'})",
-                    "target_version": row.get("current_version") or "*",
-                }
-            )
+            # There is no "remove this dependency" action in the staging cart, so do not
+            # offer a rollback that would be a no-op. Only a real swap is actionable.
             conflicts.append(
                 {
                     "id": f"license:{row['name']}",
@@ -1197,6 +1376,7 @@ def _build_rows(
 ) -> list[dict]:
     rows: list[dict] = []
     osv_failed = bool(osv_status is not None and not osv_status.get("ok", True))
+    paginated = set((osv_status or {}).get("pagination_packages") or [])
     for pkg in packages:
         meta = registry.get(pkg.name) or _registry_fallback(pkg)
         vulns = list(osv_map.get((pkg.name, pkg.ecosystem)) or [])
@@ -1223,7 +1403,7 @@ def _build_rows(
                     "id": vuln.get("id"),
                     "cve": vuln.get("cve"),
                     "severity": vuln.get("severity"),
-                    "summary": vuln.get("summary"),
+                    "summary": _sanitize_registry_text(vuln.get("summary"), 240),
                     "fixed": fix,
                     "unhydrated": bool(vuln.get("unhydrated")),
                 }
@@ -1232,6 +1412,8 @@ def _build_rows(
             findings_status = "skipped_unpinned"
         elif not row_vulns and osv_failed:
             findings_status = "lookup_failed"
+        elif pkg.name in paginated:
+            findings_status = "partial"
         elif any(vuln["unhydrated"] for vuln in row_vulns):
             findings_status = "partial"
         elif row_vulns:
@@ -1252,7 +1434,9 @@ def _build_rows(
             if not vuln.get("fixed") or parse_semver(str(vuln["fixed"])) > minimal_tuple
         ]
 
-        if findings_status in {"skipped_unpinned", "lookup_failed"}:
+        if findings_status in {"skipped_unpinned", "lookup_failed"} or (
+            findings_status == "partial" and not row_vulns
+        ):
             severity = "UNKNOWN"
         else:
             severity_rank = 0
@@ -1278,13 +1462,24 @@ def _build_rows(
         )
         major_bump = bool(
             latest
-            and parse_semver(latest)[0] > parse_semver(current)[0]
             and current != "*"
+            and is_breaking_upgrade(current, latest)
         )
         license_name = meta.get("license")
         registry_error = meta.get("error")
         if raw_latest and not latest and not registry_error:
             registry_error = "registry version rejected by validator"
+        # Only a verified, strictly newer same-release-line target is safe to install.
+        install_safe = ""
+        if findings_status in {"clean", "findings"} and current not in {"", "*"}:
+            safe_target = str(minimal_safe)
+            if (
+                safe_target not in {"", "*"}
+                and is_safe_version(safe_target)
+                and parse_semver(safe_target) > parse_semver(current)
+                and same_release_line(current, safe_target)
+            ):
+                install_safe = _install_command(pkg.ecosystem, pkg.name, safe_target)
         rows.append(
             {
                 "name": pkg.name,
@@ -1303,7 +1498,8 @@ def _build_rows(
                 "findings_status": findings_status,
                 "alternative": alternative,
                 "peer_typescript": meta.get("peer_typescript"),
-                "install_cmd_safe": _install_command(pkg.ecosystem, pkg.name, minimal_safe),
+                "peer_typescript_latest": meta.get("peer_typescript_latest"),
+                "install_cmd_safe": install_safe,
                 "install_cmd_latest": _install_command(pkg.ecosystem, pkg.name, latest),
                 "registry_error": registry_error,
             }
@@ -1324,7 +1520,7 @@ async def analyze_packages(
     osv_status: dict = {}
     try:
         if active_client is None:
-            active_client = httpx.AsyncClient(follow_redirects=True)
+            active_client = httpx.AsyncClient(follow_redirects=False)
         osv_map, registry_results = await asyncio.gather(
             query_osv_batch(packages, active_client, status=osv_status),
             asyncio.gather(
@@ -1366,6 +1562,7 @@ async def analyze_packages(
         not osv_status.get("ok", True)
         or osv_status.get("partial")
         or osv_status.get("truncated")
+        or osv_status.get("pagination")
         or osv_status.get("skipped")
         or any(
             row.get("findings_status") in {"partial", "lookup_failed", "skipped_unpinned"}
@@ -1383,13 +1580,19 @@ async def analyze_packages(
         for vuln in row["vulns"]
         if str(vuln.get("severity") or "").upper() == "CRITICAL"
     )
+    unknown_count = sum(
+        1
+        for row in rows
+        for vuln in row["vulns"]
+        if str(vuln.get("severity") or "").upper() == "UNKNOWN"
+    )
     high_count = sum(
         1
         for row in rows
         for vuln in row["vulns"]
         if str(vuln.get("severity") or "").upper() == "HIGH"
     )
-    safe_commands = _aggregate_commands(rows, "minimal_safe_version")
+    safe_commands = _aggregate_commands(rows, "minimal_safe_version", same_major_only=True)
     latest_commands = _aggregate_commands(rows, "latest_version")
 
     return {
@@ -1400,6 +1603,7 @@ async def analyze_packages(
         "grade": grade,
         "total_cves": total_cves,
         "critical_count": critical_count,
+        "unknown_count": unknown_count,
         "high_count": high_count,
         "deprecated_count": sum(1 for row in rows if row.get("deprecated")),
         "package_count": len(rows),

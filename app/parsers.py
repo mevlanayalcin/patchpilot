@@ -153,6 +153,10 @@ def clean_version(spec: str) -> str:
     normalized = value.strip()
     if not normalized or normalized in {"*", "x", "X", "latest", "any", "-"}:
         return "*"
+    # A tag such as ``next``/``beta``/``canary`` is not a comparable version. Treat it
+    # as unpinned so OSV is not queried with a tag and the row cannot look CLEAN.
+    if not normalized[0].isdigit():
+        return "*"
     # Trailing wildcards resolve to zero so the version stays queryable.
     normalized = re.sub(r"(?:\.(?:\*|x|X))+$", ".0", normalized)
     return normalized
@@ -202,20 +206,41 @@ def parse_package_json(text: str) -> list[PackageSpec]:
     return _cap(specs)
 
 
+def _requirements_lines(text: str) -> list[str]:
+    """Join pip line continuations, then return each logical line."""
+    lines: list[str] = []
+    pending = ""
+    for raw_line in str(text).splitlines():
+        stripped = raw_line.rstrip()
+        if stripped.endswith("\\"):
+            pending += stripped[:-1].strip() + " "
+            continue
+        lines.append(pending + stripped)
+        pending = ""
+    if pending.strip():
+        lines.append(pending)
+    return lines
+
+
+def _normalize_requirement_line(raw_line: str) -> str:
+    """Strip comments, environment markers and comma clauses like pip does."""
+    line = str(raw_line).split("#", 1)[0].strip()
+    line = line.split(";", 1)[0].strip()
+    return line.split(",", 1)[0].strip()
+
+
 def parse_requirements_txt(text: str) -> list[PackageSpec]:
     """Parse pip requirements lines, skipping comments, options and includes."""
     specs: list[PackageSpec] = []
     seen: set[str] = set()
-    for raw_line in text.splitlines():
+    for raw_line in _requirements_lines(text):
         if len(specs) >= MAX_PACKAGES:
             break
-        line = raw_line.split("#", 1)[0].strip()
+        line = _normalize_requirement_line(raw_line)
         if not line:
             continue
         if line.startswith(("-", "--")) or "://" in line or line.startswith(("git+", "file:")):
             continue
-        line = line.split(";", 1)[0].strip()
-        line = line.split(",", 1)[0].strip()
         match = _REQ_LINE_RE.match(line)
         if not match:
             continue
@@ -423,20 +448,25 @@ async def _parse_github_repo(
 
 
 def _requirements_like(text: str) -> bool:
-    lines = [line for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+    lines = [
+        _normalize_requirement_line(line)
+        for line in _requirements_lines(text)
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    lines = [line for line in lines if line]
     if not lines:
         return False
     if "@" in text or _ECOSYSTEM_PREFIX_RE.search(text):
         return False
     matched = 0
     for line in lines:
-        if line.strip().startswith(("-", "--")):
+        if line.startswith(("-", "--")):
             matched += 1
             continue
-        if _REQ_LINE_RE.match(line.split("#", 1)[0].strip()):
+        if _REQ_LINE_RE.match(line):
             matched += 1
     return matched == len(lines) and any(
-        re.search(r"(==|>=|<=|~=|>|<)", line) for line in lines
+        re.search(r"(==|>=|<=|~=|!=|>|<)", line) for line in lines
     )
 
 

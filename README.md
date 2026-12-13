@@ -90,19 +90,35 @@ Follow-ups the agent answers: `safe only`, `alternatives`, `commands`,
   conflict -4 (capped at five conflicts). Grade is A >= 90, B >= 80, C >= 70, D >= 60,
   otherwise F.
 - **`minimal_safe_version`** is the highest stable fix that applies to the pinned
-  version, preferring a fix on the current major so a patch does not silently become a
-  major upgrade. Pre-release fixes are never recommended; with no advisory it is the
-  latest release on the current major. Advisories whose only fix is left open by that
-  choice are listed in `open_advisories` instead of being hidden.
+  version **on its current release line**; it never falls through to a higher major.
+  While the major is zero, SemVer treats the minor digit as breaking, so `0.21.x` is a
+  different line from `0.31.x` and `0.21.1 -> 0.31.0` is never labelled safe. With no
+  same-line advisory fix it is the latest release on the current line, or the installed
+  version when none exists. Advisories whose only fix is on another line stay in
+  `open_advisories`; a fully hydrated row may also show clearly labelled `latest_*`
+  commands that cross the line, while a partial or unverified row emits no command.
+  Pre-release fixes (SemVer `-rc` and PEP 440 forms such as `2.0.0rc1`) are never
+  recommended.
+- **An incomplete OSV result cannot earn an A or B grade.** When the batch fails, a
+  package is unpinned/unverified, the detail budget truncates advisories, or OSV
+  returns a `next_page_token`, the safety score is capped at grade **C**.
 - **OSV coverage is explicit.** `osv_status` reports whether the batch succeeded,
-  how many versions were skipped (`*` ranges), how many details were hydrated, and
-  whether the top-12 detail budget truncated the list. Advisories beyond the budget stay
-  in `vulns` as `UNKNOWN`/`unhydrated`, never silently CLEAN; a failed lookup marks the
-  package `lookup_failed`.
+  how many versions were skipped (`*` ranges), how many details were hydrated,
+  whether the top-12 detail budget truncated the list, and whether OSV returned a
+  `next_page_token` (treated as partial, never as a complete page). Advisories beyond
+  the budget stay in `vulns` as `UNKNOWN`/`unhydrated`, never silently CLEAN; a failed
+  lookup marks the package `lookup_failed`. The reply header reports unknown-severity
+  findings next to critical count, and top findings are ordered by `SEVERITY_ORDER`
+  while rotating across packages inside a severity band.
 - **Nebius telemetry** is measured per request: `latencyMs` is wall-clock time around
   the completion and `tokensPerSec` is `completion_tokens / latency`. When the model is
-  unavailable the report says `fallback` with the reason and `0.0 tok/s`; nothing is
-  estimated or invented.
+  unavailable the report says `fallback` with the reason, names no model and prints no
+  tok/s figure. A missing key says no model call was made; an attempted or failed call
+  says the model output was not used. Nothing is estimated or invented.
+- **A conflicting cart has no install command.** `/api/simulate-upgrade` returns
+  `commands_suppressed=true`, empty `resolved_commands`, and blank
+  `swaps_applied[].command` while `can_apply=false`; every command appears only after
+  all peer/policy conflicts are resolved.
 
 ## HTTP API
 
@@ -111,13 +127,14 @@ Follow-ups the agent answers: `safe only`, `alternatives`, `commands`,
 | `GET /` | — | the workbench (`static/index.html`) |
 | `GET /api/health` | — | version, agent address, Agentverse/ASI:One links, Nebius state |
 | `POST /api/audit` | `{"input", "zero_breaking", "block_copyleft"}` | full report (`osv_status`, `open_advisories`) + `telemetry` |
-| `POST /api/simulate-upgrade` | `{"packages", "staged", "swaps", "zero_breaking", "block_copyleft"}` | `conflicts`, `resolved_commands`, `swaps_applied`, `can_apply` |
+| `POST /api/simulate-upgrade` | `{"packages", "staged", "swaps", "zero_breaking", "block_copyleft"}` | `conflicts`, `resolved_commands`, `commands_suppressed`, `swaps_applied`, `can_apply` |
 
 Bodies over 64KB get `413`, including chunked uploads without a `Content-Length`.
 
 ## Limits
 
-- At most 20 packages per audit, and only the pinned/declared version is queried
+- At most 20 packages per audit (the parser truncates at 20 and `/api/audit` rejects
+  more than 20 if a caller bypasses the parser), and only the pinned/declared version is queried
   (`*` ranges are skipped by OSV). One batch call feeds at most 12 detail lookups,
   spread round-robin across packages; every remaining id stays visible as
   `UNKNOWN`/`unhydrated`.

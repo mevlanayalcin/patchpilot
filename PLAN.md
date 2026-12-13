@@ -38,33 +38,44 @@ truncation. A failed lookup is never rendered as CLEAN.
 risk, major bump and conflict, clamped to 0-100, mapped to A-F. Two runs on the same
 data always produce the same grade, which is what makes the test suite meaningful.
 
-**`minimal_safe_version` clears the advisory set.** OSV ranges are evaluated
-(`introduced` / `fixed` / `last_affected`) so a fix from an unrelated branch is not
-recommended. Among applicable fixes it takes the highest stable one on the current
-major, falling back to a cross-major fix only when nothing on the current major clears
-the finding. Pre-releases are excluded. Taking the lowest fix would hand users an
-upgrade that still leaves a known CVE.
+**`minimal_safe_version` stays on the current release line and lists what remains open.**
+OSV ranges are evaluated (`introduced` / `fixed` / `last_affected`) so a fix from an
+unrelated branch is not recommended. Among applicable fixes it takes the highest stable
+one on the current line and never falls back to a higher major; while the major is zero
+the minor digit is the breaking boundary, so `0.21.x` and `0.31.x` are different lines.
+A fix outside that line is surfaced in `open_advisories`; a fully hydrated row may add
+clearly labelled `latest_*` commands, while a partial or unverified row emits none.
+Pre-releases are excluded (SemVer `-rc` and PEP 440
+`rc`/`a`/`b`/`dev` forms). Findings whose fix is not on the chosen target are reported in
+`open_advisories` instead of being called cleared.
 
 **Staged work is a state machine, and the server owns it.** `/api/simulate-upgrade`
 accepts `staged` versions and `swaps` (curated replacements). Swapped packages leave the
 conflict set and produce an explicit uninstall/install command, so `can_apply` reflects
-the plan the user sees in the cart rather than a partial view.
+the plan the user sees in the cart rather than a partial view. While `can_apply` is
+false, `resolved_commands` is empty, `swaps_applied[].command` is blank and
+`commands_suppressed` is true: the API never hands back a copy-paste command for a plan
+its own engine calls conflicting, even when one swap alone would be valid.
 
 **Conflict engine stays deterministic and small.** Five peer rules (`react`/`react-dom`,
 `next`/`react`, `fastapi`/`pydantic`, `@types/react`/`react`, `typescript`/
-`@typescript-eslint/*`), one `MAJOR_BREAK` rule for staged upgrades, one
+`@typescript-eslint/*`), one breaking-upgrade rule for staged upgrades, one
 `LICENSE_POLICY` rule for copyleft. Peer checks run on the versions actually installed,
-not on hypothetical latest versions; the TypeScript rule evaluates the plugin's published
-`peerDependencies.typescript` range against the TypeScript version and skips a package
-that does not publish one instead of guessing from major numbers. Each conflict carries
-`pin_safe_minor`, `swap_alternative` and/or `rollback` resolutions with concrete target
-versions; the UI and `/api/simulate-upgrade` both replay the same function, so the cart,
-the API and the tests cannot disagree.
+not on hypothetical latest versions; the TypeScript rule evaluates the installed
+plugin's published `peerDependencies.typescript` range against the TypeScript version,
+skips a package that does not publish one, and skips a plugin staged to a different
+version whose range was not fetched. Each resolution names the package it acts on
+(`pin_safe_minor` for a newer same-release-line target, `swap_alternative`, or `rollback`
+of the staged counterpart); pins equal to the installed version are dropped, and a
+conflict with nothing actionable (for example a copyleft package with no curated swap)
+carries an empty resolution list rather than a no-op button. The UI and
+`/api/simulate-upgrade` both replay the same function, so the cart, the API and the tests
+cannot disagree.
 
 **SLA before narration.** `asyncio.wait_for` wraps parse + analyze + complete with a 15s
 budget (env `AGENT_SLA_SECONDS`) and the LLM itself times out at 8s. If the SLA trips,
 the reply is still a complete markdown answer: header, partial-state note, last known
-grade, telemetry line marked `deterministic fallback: sla_timeout`.
+grade, telemetry line marked `deterministic fallback (sla_timeout); model output was not used`.
 
 **Telemetry is derived, never simulated.** `latencyMs` comes from
 `time.perf_counter()` around the completion, `tokensPerSec` from
