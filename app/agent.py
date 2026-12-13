@@ -307,7 +307,7 @@ def _command_lines(analysis: dict, *, safe: bool = True) -> list[str]:
     ]
     selected = [command for command in selected if command]
     if not selected and safe:
-        return _command_lines(analysis, safe=False)
+        return ["No verified safe upgrade target; review the findings and coverage notes."]
     if not selected:
         return ["No upgrade command needed for these versions."]
     return ["```bash", *selected, "```"]
@@ -327,6 +327,67 @@ def _conflict_lines(analysis: dict, limit: int = 4) -> list[str]:
     return lines
 
 
+def _coverage_lines(analysis: dict) -> list[str]:
+    """Surface OSV coverage gaps and advisories left open by the chosen target."""
+    rows = _sorted_rows(analysis)
+    status = analysis.get("osv_status") or {}
+    notes: list[str] = []
+    if status.get("ok") is False:
+        notes.append(
+            f"- **OSV lookup failed** ({status.get('error') or 'unknown error'}); "
+            "affected packages are unverified, not clean."
+        )
+    if status.get("partial") or status.get("truncated"):
+        notes.append(
+            f"- **Advisory detail incomplete**: hydrated {status.get('hydrated', 0)} "
+            f"of {status.get('hydrated', 0) + status.get('unhydrated', 0)} ids; "
+            f"{status.get('unhydrated', 0)} remain UNKNOWN."
+        )
+    if status.get("skipped"):
+        notes.append(
+            f"- {status.get('skipped')} unpinned package(s) were not queried by OSV."
+        )
+    for row in rows:
+        finding_status = row.get("findings_status")
+        if finding_status == "lookup_failed":
+            notes.append(f"- `{row['name']}`: OSV lookup failed; findings unverified.")
+        elif finding_status == "skipped_unpinned":
+            notes.append(f"- `{row['name']}`: unpinned version; OSV not queried.")
+        elif finding_status == "partial":
+            notes.append(
+                f"- `{row['name']}`: some advisory details are unhydrated (UNKNOWN)."
+            )
+        open_items = row.get("open_advisories") or []
+        if not open_items:
+            continue
+        identifiers = ", ".join(
+            str(item.get("cve") or item.get("id") or "OSV") for item in open_items[:3]
+        )
+        extra = f" +{len(open_items) - 3}" if len(open_items) > 3 else ""
+        fixed = next(
+            (item.get("fixed") for item in open_items if item.get("fixed")), None
+        )
+        fix_note = f"; nearest fix `{fixed}`" if fixed else "; no fix published"
+        notes.append(
+            f"- `{row['name']}` leaves {identifiers}{extra} open{fix_note}."
+        )
+    return notes
+
+
+def _upgrade_target(row: dict) -> str | None:
+    """A verified target strictly above the installed version, or None."""
+    target = row.get("minimal_safe_version")
+    current = row.get("current_version")
+    if not target or target == "*" or not current or current == "*":
+        return None
+    if row.get("findings_status") not in {None, "clean", "findings"}:
+        return None
+    if parse_semver(str(target)) <= parse_semver(str(current)):
+        return None
+    return str(target)
+
+
+
 def _deterministic_advice(analysis: dict | None) -> str:
     if not analysis or not analysis.get("packages"):
         return "No dependencies to advise on."
@@ -340,16 +401,32 @@ def _deterministic_advice(analysis: dict | None) -> str:
         )
         riskiest = rows[0]
         top_vuln = (riskiest.get("vulns") or [None])[0]
-        if top_vuln:
+        target = _upgrade_target(riskiest)
+        if top_vuln and target:
             identifier = top_vuln.get("cve") or top_vuln.get("id")
             pieces.append(
-                f"Start with {riskiest['name']} ({identifier}) — move to "
-                f"{riskiest.get('minimal_safe_version') or riskiest.get('latest_version')}."
+                f"Start with {riskiest['name']} ({identifier}) — move to {target}."
+            )
+        elif top_vuln:
+            pieces.append(
+                f"No verified same-package fix is available for {riskiest['name']}; "
+                "review its open advisories before upgrading."
             )
     else:
-        pieces.append(
-            f"No known CVEs for the {analysis.get('package_count', 0)} audited versions."
-        )
+        unverified = [
+            row
+            for row in rows
+            if row.get("findings_status") not in {None, "clean"}
+        ]
+        if unverified:
+            pieces.append(
+                f"OSV coverage is incomplete for {len(unverified)} package(s); "
+                "0 hydrated CVEs is not a clean result."
+            )
+        else:
+            pieces.append(
+                f"No known CVEs for the {analysis.get('package_count', 0)} audited versions."
+            )
     deprecated = [row["name"] for row in rows if row.get("deprecated")]
     if deprecated:
         pieces.append("Deprecated packages: " + ", ".join(deprecated[:4]) + ".")
@@ -367,6 +444,7 @@ def _deterministic_advice(analysis: dict | None) -> str:
 
 def _compose_audit_reply(analysis: dict, meta: dict | None, llm: dict | None) -> str:
     telemetry = (llm or {}).get("telemetry")
+    coverage = _coverage_lines(analysis)
     lines = [
         REPLY_HEADER,
         _summary_line(analysis),
@@ -374,6 +452,7 @@ def _compose_audit_reply(analysis: dict, meta: dict | None, llm: dict | None) ->
         "",
         "**Top findings**",
         *_finding_lines(analysis),
+        *([ "", "**OSV coverage**", *coverage] if coverage else []),
         *_conflict_lines(analysis),
         "",
         "**Copy-paste safe upgrade**",
@@ -397,6 +476,7 @@ def _llm_prompt(analysis: dict, meta: dict | None) -> str:
         "safety_score": analysis.get("safety_score"),
         "total_cves": analysis.get("total_cves"),
         "critical_count": analysis.get("critical_count"),
+        "osv_status": analysis.get("osv_status"),
         "conflicts": [conflict["kind"] for conflict in analysis.get("conflicts") or []],
         "packages": [
             {
@@ -406,6 +486,10 @@ def _llm_prompt(analysis: dict, meta: dict | None) -> str:
                 "latest": row.get("latest_version"),
                 "minimal_safe": row.get("minimal_safe_version"),
                 "severity": row.get("severity"),
+                "findings_status": row.get("findings_status"),
+                "open_advisories": [
+                    item.get("id") for item in (row.get("open_advisories") or [])[:3]
+                ],
                 "license": row.get("license"),
                 "deprecated": row.get("deprecated"),
                 "vulns": [
@@ -461,30 +545,39 @@ def _target_major_break(row: dict) -> bool:
 
 
 def _followup_safe_only(analysis: dict) -> str:
-    safe_rows = [row for row in _sorted_rows(analysis) if not _target_major_break(row)]
-    deferred = [row for row in _sorted_rows(analysis) if _target_major_break(row)]
+    all_rows = _sorted_rows(analysis)
+    verified = [
+        row
+        for row in all_rows
+        if row.get("findings_status") in {None, "clean", "findings"}
+    ]
+    unverified = [
+        row
+        for row in all_rows
+        if row.get("findings_status") not in {None, "clean", "findings"}
+    ]
+    safe_rows = [row for row in verified if not _target_major_break(row)]
+    deferred = [row for row in all_rows if _target_major_break(row)]
     if not safe_rows:
         lines = [
             REPLY_HEADER,
             "**Safe-only view**",
-            "Every audited package needs a major bump to reach its fix, so there is no "
-            "patch or minor upgrade to apply.",
+            "Every audited package either needs a major bump to reach its fix or has "
+            "unverified OSV coverage, so there is no patch or minor upgrade to apply.",
         ]
         if deferred:
             lines.append(f"Deferred major bumps: {', '.join(row['name'] for row in deferred[:6])}")
+        if unverified:
+            lines.append(
+                f"Unverified (not offered): {', '.join(row['name'] for row in unverified[:6])}"
+            )
         lines.extend(["", "Ask for `alternatives` if you want curated replacements instead."])
         return "\n".join(lines)
-    rows = [
-        row
-        for row in safe_rows
-        if row.get("minimal_safe_version") not in (None, "*")
-        and row.get("minimal_safe_version") != row.get("current_version")
-    ]
+    rows = [row for row in safe_rows if _upgrade_target(row)]
     already_latest = [
         row["name"]
         for row in safe_rows
-        if row.get("minimal_safe_version") in (None, "*")
-        or row.get("minimal_safe_version") == row.get("current_version")
+        if not _upgrade_target(row)
     ]
     if not rows:
         lines = [
@@ -494,6 +587,10 @@ def _followup_safe_only(analysis: dict) -> str:
         ]
         if deferred:
             lines.append(f"Deferred major bumps: {', '.join(row['name'] for row in deferred[:6])}")
+        if unverified:
+            lines.append(
+                f"Unverified (not offered): {', '.join(row['name'] for row in unverified[:6])}"
+            )
         lines.extend(["", "Ask for `alternatives` if you want curated replacements instead."])
         return "\n".join(lines)
     commands = []
@@ -618,10 +715,17 @@ def _compare_verdict(left: dict, right: dict) -> str:
         )
     safer = left if left_rank < right_rank else right
     riskier = right if safer is left else left
+    target = _upgrade_target(riskier)
+    if target:
+        return (
+            f"`{safer.get('name')}` is the lower-risk dependency "
+            f"({safer.get('severity')} vs {riskier.get('severity')}); upgrade "
+            f"`{riskier.get('name')}` to {target} first."
+        )
     return (
         f"`{safer.get('name')}` is the lower-risk dependency "
-        f"({safer.get('severity')} vs {riskier.get('severity')}); upgrade `{riskier.get('name')}` "
-        f"to {riskier.get('minimal_safe_version') or riskier.get('latest_version')} first."
+        f"({safer.get('severity')} vs {riskier.get('severity')}); no verified fix is "
+        f"available for `{riskier.get('name')}` yet."
     )
 
 
