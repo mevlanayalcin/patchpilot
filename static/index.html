@@ -122,8 +122,13 @@
   .prompt-card .mono { color: #cfe6ff; }
   .foot { color: var(--muted); font-size: 12px; text-align: center; margin-top: 26px; }
   .badge-inline { font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .use-cases { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .use-card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; }
+  .use-card strong { display: block; font-size: 13.5px; color: var(--text); margin-bottom: 4px; }
+  .use-card p { margin: 0; font-size: 12.5px; color: var(--muted); line-height: 1.45; }
   @media (max-width: 900px) {
     .grid2 { grid-template-columns: 1fr; }
+    .use-cases { grid-template-columns: 1fr; }
     h1 { font-size: 19px; }
   }
 </style>
@@ -144,6 +149,24 @@
       <a class="btn ghost" id="shelledLink" href="#" target="_blank" rel="noopener" hidden>Shelled AI Workbench</a>
     </div>
   </header>
+
+  <section class="panel" aria-label="Why teams run this before every deploy">
+    <h2>Why teams run this before every deploy</h2>
+    <div class="use-cases" style="margin-bottom:0">
+      <div class="use-card">
+        <strong>1 · Avoid blind upgrade breakages</strong>
+        <p>Paste <code>package.json</code>, <code>requirements.txt</code>, or a GitHub URL to get minimal same-major patch pins from live OSV.dev advisories.</p>
+      </div>
+      <div class="use-card">
+        <strong>2 · Catch peer mismatches early</strong>
+        <p>Simulate React 18→19 or FastAPI/Pydantic upgrades and resolve breaking conflicts with 1-click Pin, Swap, or Rollback + Undo.</p>
+      </div>
+      <div class="use-card">
+        <strong>3 · Clear client license checks</strong>
+        <p>Flag GPL/AGPL copyleft dependencies and swap deprecated libraries (<code>moment</code>, <code>request</code>) before merging a release PR.</p>
+      </div>
+    </div>
+  </section>
 
   <section class="panel">
     <h2>1 · Paste a stack</h2>
@@ -338,6 +361,27 @@ function severityRank(severity) {
   return { CRITICAL: 5, HIGH: 4, MEDIUM: 3, UNKNOWN: 2, LOW: 1, CLEAN: 0 }[severity] || 0;
 }
 
+function versionParts(version) {
+  return String(version || "").split("-")[0].split(".").map(function (part) {
+    return parseInt(part, 10) || 0;
+  });
+}
+
+function isHigherVersion(target, current) {
+  const left = versionParts(target);
+  const right = versionParts(current);
+  for (let index = 0; index < 3; index += 1) {
+    if ((left[index] || 0) !== (right[index] || 0)) {
+      return (left[index] || 0) > (right[index] || 0);
+    }
+  }
+  return false;
+}
+
+function sameMajorVersion(target, current) {
+  return (versionParts(target)[0] || 0) === (versionParts(current)[0] || 0);
+}
+
 function stageVersion(name, version) {
   if (!version || version === "*") return;
   state.staged[name] = version;
@@ -370,7 +414,7 @@ function redo() {
 function osvLabel(status) {
   const data = status || {};
   if (data.ok === false) return "failed";
-  if (data.partial || data.skipped) return "partial";
+  if (data.partial || data.skipped || data.pagination) return "partial";
   return "ok";
 }
 
@@ -412,7 +456,12 @@ function renderRows() {
       ? ' <span class="badge-inline">' + esc(findingLabels[row.findings_status]) + "</span>"
       : "";
     const openCount = (row.open_advisories || []).length;
-    const stageSafe = row.minimal_safe_version && row.minimal_safe_version !== "*"
+    const verified = !row.findings_status || ["clean", "findings"].includes(row.findings_status);
+    const stageSafe = verified
+      && row.minimal_safe_version && row.minimal_safe_version !== "*"
+      && row.current_version && row.current_version !== "*"
+      && isHigherVersion(row.minimal_safe_version, row.current_version)
+      && sameMajorVersion(row.minimal_safe_version, row.current_version)
       ? '<button class="btn tiny" data-stage="' + esc(row.name) + '" data-version="' + esc(row.minimal_safe_version) + '">Safe</button>'
       : "";
     const stageLatest = row.latest_version
@@ -480,7 +529,7 @@ function renderCommands() {
   el("commands").textContent = text || "No upgrade command needed for these versions.";
   el("commandHint").textContent = state.staged && Object.keys(state.staged).length
     ? Object.keys(state.staged).length + " package(s) staged"
-    : "safe defaults";
+    : "verified same-major defaults";
 }
 
 async function resimulate() {
@@ -506,10 +555,17 @@ async function resimulate() {
     const data = await response.json();
     state.conflicts = data.conflicts || [];
     state.swapsApplied = data.swaps_applied || [];
-    state.commands = {
-      npm: (data.resolved_commands || {}).npm || "",
-      pypi: (data.resolved_commands || {}).pypi || ""
-    };
+    const hasStaging = Object.keys(state.staged).length || Object.keys(state.swaps).length;
+    const defaults = (state.report && state.report.upgrade_commands) || {};
+    state.commands = hasStaging
+      ? {
+        npm: (data.resolved_commands || {}).npm || "",
+        pypi: (data.resolved_commands || {}).pypi || ""
+      }
+      : {
+        npm: defaults.safe_npm || "",
+        pypi: defaults.safe_pypi || ""
+      };
     renderConflicts();
     renderCommands();
     const swapNote = state.swapsApplied.length
@@ -528,19 +584,22 @@ function applyResolution(conflictIndex, resolutionIndex) {
   if (!conflict) return;
   const resolution = (conflict.resolutions || [])[resolutionIndex];
   if (!resolution) return;
+  // Every resolution names the package it acts on: a peer rollback may target the
+  // staged counterpart (react/typescript), not the conflict's package.
+  const targetPackage = resolution.package || conflict.package;
   if (resolution.action === "rollback") {
-    unstage(conflict.package);
+    unstage(targetPackage);
     return;
   }
   if (resolution.action === "swap_alternative") {
-    delete state.staged[conflict.package];
-    state.swaps[conflict.package] = resolution.target_version;
+    delete state.staged[targetPackage];
+    state.swaps[targetPackage] = resolution.target_version;
     snapshot();
     renderCart();
     resimulate();
     return;
   }
-  stageVersion(conflict.package, resolution.target_version);
+  stageVersion(targetPackage, resolution.target_version);
 }
 
 async function runAudit() {
@@ -572,6 +631,10 @@ async function runAudit() {
     state.staged = {};
     state.swaps = {};
     state.swapsApplied = [];
+    state.commands = {
+      npm: ((data.upgrade_commands || {}).safe_npm) || "",
+      pypi: ((data.upgrade_commands || {}).safe_pypi) || ""
+    };
     state.history = [{ staged: {}, swaps: {} }];
     state.historyIndex = 0;
     syncHistoryButtons();

@@ -241,6 +241,7 @@ def row(
     deprecated: str | None = None,
     vulns: list[dict] | None = None,
     peer_typescript: str | None = None,
+    peer_typescript_latest: str | None = None,
 ) -> dict:
     return {
         "name": name,
@@ -256,6 +257,7 @@ def row(
         "severity": severity,
         "alternative": alternative,
         "peer_typescript": peer_typescript,
+        "peer_typescript_latest": peer_typescript_latest,
     }
 
 
@@ -277,6 +279,9 @@ def row(
         ("", "*"),
         ("*", "*"),
         ("latest", "*"),
+        ("next", "*"),
+        ("beta", "*"),
+        ("canary", "*"),
         ("1.2.x", "1.2.0"),
         (">=1.2.3 <2.0.0", "1.2.3"),
         ("  ^  1.4.0  ", "1.4.0"),
@@ -301,6 +306,24 @@ def test_parse_package_json_covers_both_blocks_and_caps():
     ]
     assert specs[0].ecosystem == "npm"
     assert specs[0].raw_spec == "^4.17.20"
+
+
+def test_parse_package_json_treats_dist_tags_as_unpinned():
+    text = json.dumps(
+        {
+            "dependencies": {
+                "react": "next",
+                "next": "canary",
+                "typescript": "beta",
+                "lodash": "4.17.21",
+            }
+        }
+    )
+    specs = {spec.name: spec.version for spec in parse_package_json(text)}
+    assert specs["react"] == "*"
+    assert specs["next"] == "*"
+    assert specs["typescript"] == "*"
+    assert specs["lodash"] == "4.17.21"
 
 
 def test_parse_package_json_caps_at_twenty_and_rejects_junk():
@@ -560,6 +583,28 @@ async def test_query_osv_batch_hydrates_details():
     assert result[("clean-pkg", "npm")] == []
 
 
+async def test_query_osv_batch_treats_next_page_token_as_partial():
+    packages = [PackageSpec(name="big", version="1.0.0", ecosystem="npm")]
+    client = FakeHttpClient(
+        post={
+            OSV_BATCH: FakeResponse(
+                payload={
+                    "results": [
+                        {"vulns": [{"id": "GHSA-a"}], "next_page_token": "page-2"}
+                    ]
+                }
+            )
+        },
+        get={f"{OSV_VULN}/GHSA-a": FakeResponse(payload=osv_vuln("GHSA-a"))},
+    )
+    status: dict = {}
+    result = await query_osv_batch(packages, client, status=status)
+    assert result[("big", "npm")][0]["id"] == "GHSA-a"
+    assert status["pagination"] == 1
+    assert status["pagination_packages"] == ["big"]
+    assert status["partial"] is True
+
+
 async def test_query_osv_batch_caps_details_at_twelve_without_hiding_findings():
     packages = [PackageSpec(name="big", version="1.0.0", ecosystem="npm")]
     ids = [f"GHSA-{index:04d}" for index in range(15)]
@@ -703,6 +748,29 @@ async def test_fetch_registry_meta_npm_and_pypi():
     assert pypi_meta["latest_version"] == "2.32.3"
     assert pypi_meta["license"] == "Apache Software License"
     assert pypi_meta["deprecated"] is None
+
+
+async def test_fetch_registry_meta_reads_installed_eslint_peer_range():
+    pkg = PackageSpec(
+        name="@typescript-eslint/parser", version="6.21.0", ecosystem="npm"
+    )
+    client = FakeHttpClient(
+        get={
+            f"{NPM}/@typescript-eslint%2Fparser/latest": FakeResponse(
+                payload={"version": "8.0.0", "license": "MIT", "peerDependencies": {"typescript": "^8.0.0"}}
+            ),
+            f"{NPM}/@typescript-eslint%2Fparser/6.21.0": FakeResponse(
+                payload={
+                    "version": "6.21.0",
+                    "license": "MIT",
+                    "peerDependencies": {"typescript": ">=4.3.5 <5.3.0"},
+                }
+            ),
+        }
+    )
+    meta = await fetch_registry_meta(pkg, client)
+    assert meta["latest_version"] == "8.0.0"
+    assert meta["peer_typescript"] == ">=4.3.5 <5.3.0"
 
 
 async def test_fetch_registry_meta_handles_404_and_timeout():
@@ -909,7 +977,6 @@ def test_peer_conflict_react_react_dom():
     assert conflict["id"] == "peer:react:react-dom"
     assert {resolution["action"] for resolution in conflict["resolutions"]} == {
         "pin_safe_minor",
-        "rollback",
     }
 
     aligned = detect_conflicts(
@@ -980,6 +1047,45 @@ def test_peer_conflict_types_react_and_eslint():
     ) == []
 
 
+def test_typescript_peer_uses_installed_range_and_only_clearable_targets():
+    installed = row(
+        "@typescript-eslint/parser",
+        "6.21.0",
+        latest="8.0.0",
+        peer_typescript=">=4.3.5 <5.3.0",
+        peer_typescript_latest="^8.0.0",
+    )
+    conflict = detect_conflicts([row("typescript", "5.4.0"), installed], {})[0]
+    assert "6.21.0 (installed)" in conflict["message"]
+    # The latest plugin still rejects TypeScript 5.4, so no pin is offered.
+    assert not any(
+        resolution["action"] == "pin_safe_minor"
+        for resolution in conflict["resolutions"]
+    )
+    # A staged plugin version has no fetched range; skip instead of misattributing.
+    assert detect_conflicts(
+        [row("typescript", "5.4.0"), installed], {"@typescript-eslint/parser": "8.0.0"}
+    ) == []
+
+    compatible_latest = row(
+        "@typescript-eslint/parser",
+        "6.21.0",
+        latest="7.1.0",
+        peer_typescript=">=4.3.5 <5.3.0",
+        peer_typescript_latest=">=5.0.0 <6.0.0",
+    )
+    compatible = detect_conflicts(
+        [row("typescript", "5.4.0"), compatible_latest], {}
+    )[0]
+    pin = next(
+        resolution
+        for resolution in compatible["resolutions"]
+        if resolution["action"] == "pin_safe_minor"
+    )
+    assert pin["target_version"] == "7.1.0"
+    assert advisory._satisfies_range("5.4.0", ">=5.0.0 <6.0.0") is True
+
+
 def test_zero_breaking_policy_flags_major_bump():
     rows = [
         row(
@@ -998,8 +1104,16 @@ def test_zero_breaking_policy_flags_major_bump():
     assert conflict["kind"] == "MAJOR_BREAK"
     assert conflict["id"] == "major:express"
     actions = {resolution["action"]: resolution for resolution in conflict["resolutions"]}
-    assert actions["pin_safe_minor"]["target_version"] == "4.18.2"
+    # No newer same-major target exists, so no pin is offered; rollback keeps current.
+    assert "pin_safe_minor" not in actions
     assert actions["rollback"]["target_version"] == "4.18.2"
+
+    minor_rows = [row("express", "4.18.2", latest="5.1.0", minimal="4.18.3", major_bump=True)]
+    minor_conflicts = detect_conflicts(minor_rows, {"express": "5.1.0"}, zero_breaking=True)
+    minor_actions = {
+        resolution["action"]: resolution for resolution in minor_conflicts[0]["resolutions"]
+    }
+    assert minor_actions["pin_safe_minor"]["target_version"] == "4.18.3"
 
     assert detect_conflicts(rows, {"express": "4.18.3"}, zero_breaking=True) == []
     assert detect_conflicts(rows, {"express": "5.1.0"}, zero_breaking=False) == []
@@ -1019,7 +1133,8 @@ def test_zero_breaking_offers_swap_for_curated_alternative():
     actions = [resolution["action"] for resolution in conflicts[0]["resolutions"]]
     assert actions == ["pin_safe_minor", "swap_alternative", "rollback"]
     swap = conflicts[0]["resolutions"][1]
-    assert swap["label"] == "Swap to lodash-es"
+    assert swap["label"] == "Swap lodash to lodash-es"
+    assert swap["package"] == "lodash"
     assert swap["target_version"] == "lodash-es"
 
 
@@ -1032,8 +1147,16 @@ def test_block_copyleft_license_policy():
     assert len(conflicts) == 1
     assert conflicts[0]["kind"] == "LICENSE_POLICY"
     assert conflicts[0]["package"] == "gpl-lib"
-    assert conflicts[0]["resolutions"][0]["action"] == "rollback"
+    # No swap exists, and the cart has no "remove dependency" action, so no resolution
+    # is offered rather than a rollback that would do nothing.
+    assert conflicts[0]["resolutions"] == []
     assert detect_conflicts(rows, {}, block_copyleft=False) == []
+
+    with_swap = [row("gpl-lib", "1.0.0", license_name="GPL-3.0", risk="copyleft",
+                     alternative={"name": "mit-lib", "ecosystem": "npm", "reason": "license"})]
+    swapped = detect_conflicts(with_swap, {}, block_copyleft=True)
+    assert [item["action"] for item in swapped[0]["resolutions"]] == ["swap_alternative"]
+    assert swapped[0]["resolutions"][0]["package"] == "gpl-lib"
 
 
 def test_conflict_resolution_state_changes():
@@ -1281,6 +1404,20 @@ async def test_chat_handler_acknowledges_first(monkeypatch):
     assert sent_to_telemetry == ["agent1qchat"]
 
 
+async def test_chat_ack_log_does_not_include_sender():
+    logs = []
+
+    class Logger:
+        def debug(self, template, *args):
+            logs.append(template % args)
+
+    ctx = SimpleNamespace(logger=Logger())
+    msg = SimpleNamespace(acknowledged_msg_id=uuid4())
+    await agent.handle_chat_ack(ctx, "agent1qprivate", msg)
+    assert logs
+    assert "agent1qprivate" not in " ".join(logs)
+
+
 async def test_chat_handler_ignores_empty_frames(monkeypatch):
     from uagents_core.contrib.protocols.chat import ChatAcknowledgement, ChatMessage
 
@@ -1466,10 +1603,21 @@ async def test_minimal_safe_version_uses_applicable_range():
     assert report["upgrade_commands"]["safe_npm"] == "npm install multi@1.6.0"
 
 
-def test_minimal_safe_version_skips_prereleases():
+def test_minimal_safe_version_never_crosses_a_major():
     assert advisory._minimal_safe_version("1.9.0", None, ["2.0.0-rc.1"]) == "1.9.0"
-    assert advisory._minimal_safe_version("1.9.0", "2.0.0", ["2.0.0-rc.1", "2.0.0"]) == "2.0.0"
-    assert advisory._minimal_safe_version("1.5.0", None, ["2.0.1", "3.0.0"]) == "3.0.0"
+    assert advisory._minimal_safe_version("1.9.0", "2.0.0", ["2.0.0-rc.1", "2.0.0"]) == "1.9.0"
+    # A fix published only on a higher major is not a "safe" target.
+    assert advisory._minimal_safe_version("1.5.0", None, ["2.0.1", "3.0.0"]) == "1.5.0"
+    # A same-major latest release still wins when no fix exists on the current major.
+    assert advisory._minimal_safe_version("1.5.0", "1.6.0", ["2.0.1"]) == "1.6.0"
+    assert advisory._minimal_safe_version("1.5.0", None, ["1.5.2"]) == "1.5.2"
+    assert advisory._is_prerelease("2.0.0rc1") is True
+    assert advisory._is_prerelease("2.0.0.dev1") is True
+    assert advisory._is_prerelease("1.0.0.rc1") is True
+    assert advisory._is_prerelease("1.0.a1") is True
+    assert advisory._is_prerelease("1.0.0_b1") is True
+    assert advisory._is_prerelease("1.0.0") is False
+    assert advisory._minimal_safe_version("1.9.0", None, ["1.9.1rc1"]) == "1.9.0"
 
 
 async def test_analyze_packages_filters_fixes_by_affected_package():
@@ -1509,6 +1657,48 @@ async def test_analyze_packages_filters_fixes_by_affected_package():
     package = report["packages"][0]
     assert package["vulns"][0]["fixed"] == "4.17.21"
     assert package["minimal_safe_version"] == "4.17.21"
+
+
+async def test_analyze_packages_matches_pep503_normalized_names():
+    def handler(**kwargs):
+        queries = (kwargs.get("json") or {}).get("queries", [])
+        return FakeResponse(
+            payload={"results": [{"vulns": [{"id": "GHSA-flask"}]} for _ in queries]}
+        )
+
+    client = FakeHttpClient(
+        post={OSV_BATCH: handler},
+        get={
+            f"{OSV_VULN}/GHSA-flask": FakeResponse(
+                payload={
+                    "id": "GHSA-flask",
+                    "summary": "cors bypass",
+                    "database_specific": {"severity": "HIGH"},
+                    "affected": [
+                        {
+                            "package": {"name": "Flask_Cors", "ecosystem": "PyPI"},
+                            "ranges": [
+                                {
+                                    "type": "ECOSYSTEM",
+                                    "events": [{"introduced": "0"}, {"fixed": "3.0.11"}],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+            f"{PYPI}/flask-cors/json": FakeResponse(
+                payload={"info": {"version": "3.0.11", "license": "MIT"}}
+            ),
+        },
+    )
+    report = await analyze_packages(
+        [PackageSpec(name="flask-cors", version="3.0.10", ecosystem="pypi")], client=client
+    )
+    package = report["packages"][0]
+    assert package["vulns"][0]["fixed"] == "3.0.11"
+    assert package["minimal_safe_version"] == "3.0.11"
+    assert report["upgrade_commands"]["safe_pypi"] == "pip install flask-cors==3.0.11"
 
 
 async def test_open_advisories_list_cross_major_fix_left_open():
@@ -1553,6 +1743,71 @@ async def test_open_advisories_list_cross_major_fix_left_open():
     assert package["minimal_safe_version"] == "1.6.0"
     assert [item["id"] for item in package["open_advisories"]] == ["GHSA-major"]
     assert package["open_advisories"][0]["fixed"] == "3.0.0"
+
+
+async def test_cross_major_only_fix_stays_out_of_safe_commands():
+    def handler(**kwargs):
+        queries = (kwargs.get("json") or {}).get("queries", [])
+        return FakeResponse(
+            payload={"results": [{"vulns": [{"id": "GHSA-major-only"}]} for _ in queries]}
+        )
+
+    client = FakeHttpClient(
+        post={OSV_BATCH: handler},
+        get={
+            f"{OSV_VULN}/GHSA-major-only": FakeResponse(
+                payload={
+                    "id": "GHSA-major-only",
+                    "summary": "only fixed on the next major",
+                    "database_specific": {"severity": "HIGH"},
+                    "affected": [
+                        {
+                            "package": {"name": "lib", "ecosystem": "npm"},
+                            "ranges": [
+                                {
+                                    "type": "SEMVER",
+                                    "events": [{"introduced": "0"}, {"fixed": "3.0.0"}],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+            f"{NPM}/lib/latest": FakeResponse(
+                payload={"version": "3.0.0", "license": "MIT"}
+            ),
+        },
+    )
+    report = await analyze_packages(
+        [PackageSpec(name="lib", version="1.5.0", ecosystem="npm")], client=client
+    )
+    package = report["packages"][0]
+    assert package["minimal_safe_version"] == "1.5.0"
+    assert package["install_cmd_safe"] == ""
+    assert [item["fixed"] for item in package["open_advisories"]] == ["3.0.0"]
+    assert report["upgrade_commands"]["safe_npm"] == ""
+    assert report["upgrade_commands"]["latest_npm"] == "npm install lib@3.0.0"
+    assert "Safe (patch/minor, keeps majors)" in agent._followup_commands(report)
+    assert "npm install lib@3.0.0" not in agent._followup_commands(report).split(
+        "Latest (may include major bumps):"
+    )[0]
+
+
+async def test_analyze_packages_marks_paginated_rows_partial():
+    client = FakeHttpClient(
+        post={OSV_BATCH: FakeResponse(payload={"results": [{"next_page_token": "page-2"}]})},
+        get={f"{NPM}/big/latest": FakeResponse(payload={"version": "1.0.1", "license": "MIT"})},
+    )
+    report = await analyze_packages(
+        [PackageSpec(name="big", version="1.0.0", ecosystem="npm")], client=client
+    )
+    package = report["packages"][0]
+    assert package["findings_status"] == "partial"
+    assert package["severity"] == "UNKNOWN"
+    assert report["osv_status"]["pagination"] == 1
+    assert report["osv_status"]["partial"] is True
+    assert report["grade"] == "C"
+    assert report["upgrade_commands"]["safe_npm"] == ""
 
 
 def test_finding_line_never_prints_the_affected_version_as_a_fix():
@@ -1675,7 +1930,7 @@ async def test_upstream_versions_are_validated_before_commands():
     assert package["latest_version"] is None
     assert package["registry_error"] == "registry version rejected by validator"
     assert package["vulns"][0]["fixed"] is None
-    assert package["install_cmd_safe"] == "npm install hostile@1.0.0"
+    assert package["install_cmd_safe"] == ""
     assert "curl" not in report["upgrade_commands"]["latest_npm"]
     assert "curl" not in report["upgrade_commands"]["safe_npm"]
 
@@ -1756,6 +2011,7 @@ def test_index_serves_workbench_without_login(api_client):
     assert response.status_code == 200
     body = response.text
     assert "PatchPilot" in body
+    assert "Why teams run this before every deploy" in body
     assert "MERRY_SHIPMAS_TELEMETRY_SLOT" in body
     assert "login" not in body.lower()
     assert "cdn." not in body
@@ -1769,7 +2025,7 @@ def test_health_reports_runtime_state(api_client):
     assert response.status_code == 200
     payload = response.json()
     assert payload["status"] == "ok"
-    assert payload["version"] == "1.0.1"
+    assert payload["version"] == "1.1.0"
     assert payload["agent_name"] == "patchpilot"
     assert payload["agent_address"].startswith("agent1q")
     assert len(payload["agent_address"]) == 65
@@ -1919,6 +2175,181 @@ def test_simulate_upgrade_applies_swaps(api_client):
     assert data["can_apply"] is True
 
 
+def test_simulate_upgrade_excludes_unchanged_and_unverified_rows(api_client):
+    payload = {
+        "packages": [
+            {
+                "name": "same",
+                "ecosystem": "npm",
+                "current_version": "1.0.0",
+                "minimal_safe_version": "1.0.0",
+                "findings_status": "clean",
+            },
+            {
+                "name": "partial",
+                "ecosystem": "npm",
+                "current_version": "1.0.0",
+                "minimal_safe_version": "1.0.1",
+                "findings_status": "partial",
+            },
+            {
+                "name": "fixed",
+                "ecosystem": "npm",
+                "current_version": "1.0.0",
+                "minimal_safe_version": "1.0.1",
+                "findings_status": "findings",
+            },
+        ],
+        "staged": {},
+    }
+    data = api_client.post("/api/simulate-upgrade", json=payload).json()
+    assert data["resolved_commands"]["npm"] == "npm install fixed@1.0.1"
+    assert [item["name"] for item in data["resolved_commands"]["per_package"]] == ["fixed"]
+
+    explicit = api_client.post(
+        "/api/simulate-upgrade", json={**payload, "staged": {"partial": "1.0.1"}}
+    ).json()
+    assert "partial@1.0.1" in explicit["resolved_commands"]["npm"]
+
+
+def test_fallback_advisory_ranks_by_severity_not_alphabetically():
+    report = {
+        "packages": [
+            row("medium-pkg", "1.0.0", severity="MEDIUM"),
+            row("critical-pkg", "1.0.0", severity="CRITICAL"),
+        ],
+        "total_cves": 2,
+        "critical_count": 1,
+    }
+    advice = main._fallback_advisory(report)
+    assert "critical-pkg" in advice
+    assert "medium-pkg" not in advice
+
+
+def _apply_resolution(payload, conflict, resolution):
+    staged = dict(payload.get("staged") or {})
+    swaps = dict(payload.get("swaps") or {})
+    package = resolution.get("package") or conflict["package"]
+    if resolution["action"] == "rollback":
+        staged.pop(package, None)
+        swaps.pop(package, None)
+    elif resolution["action"] == "swap_alternative":
+        staged.pop(package, None)
+        swaps[package] = resolution["target_version"]
+    else:
+        staged[package] = resolution["target_version"]
+        swaps.pop(package, None)
+    return {**payload, "staged": staged, "swaps": swaps}
+
+
+RESOLUTION_SCENARIOS = [
+    (
+        "react-peer",
+        {
+            "packages": [
+                {"name": "react", "ecosystem": "npm", "current_version": "18.2.0",
+                 "latest_version": "19.0.0", "minimal_safe_version": "18.3.1"},
+                {"name": "react-dom", "ecosystem": "npm", "current_version": "18.2.0",
+                 "latest_version": "19.0.0", "minimal_safe_version": "18.3.1"},
+            ],
+            "staged": {"react": "19.0.0"},
+        },
+    ),
+    (
+        "next-react",
+        {
+            "packages": [
+                {"name": "next", "ecosystem": "npm", "current_version": "14.2.0",
+                 "latest_version": "15.0.0", "minimal_safe_version": "14.2.0"},
+                {"name": "react", "ecosystem": "npm", "current_version": "18.2.0",
+                 "latest_version": "19.0.0", "minimal_safe_version": "18.3.1"},
+            ],
+            "staged": {"react": "19.0.0"},
+        },
+    ),
+    (
+        "fastapi-pydantic",
+        {
+            "packages": [
+                {"name": "fastapi", "ecosystem": "pypi", "current_version": "0.95.0",
+                 "latest_version": "0.110.0", "minimal_safe_version": "0.110.0"},
+                {"name": "pydantic", "ecosystem": "pypi", "current_version": "1.10.13",
+                 "latest_version": "2.6.0", "minimal_safe_version": "1.10.13"},
+            ],
+            "staged": {"pydantic": "2.6.0"},
+        },
+    ),
+    (
+        "types-react",
+        {
+            "packages": [
+                {"name": "@types/react", "ecosystem": "npm", "current_version": "18.2.0",
+                 "latest_version": "19.0.0", "minimal_safe_version": "18.2.0"},
+                {"name": "react", "ecosystem": "npm", "current_version": "18.2.0",
+                 "latest_version": "19.0.0", "minimal_safe_version": "18.3.1"},
+            ],
+            "staged": {"react": "19.0.0"},
+        },
+    ),
+    (
+        "typescript-plugin",
+        {
+            "packages": [
+                {"name": "typescript", "ecosystem": "npm", "current_version": "5.2.0",
+                 "latest_version": "5.4.0", "minimal_safe_version": "5.2.0"},
+                {"name": "@typescript-eslint/parser", "ecosystem": "npm",
+                 "current_version": "6.21.0", "latest_version": "7.1.0",
+                 "minimal_safe_version": "6.21.0",
+                 "peer_typescript": ">=4.3.5 <5.3.0",
+                 "peer_typescript_latest": ">=5.0.0 <6.0.0"},
+            ],
+            "staged": {"typescript": "5.4.0"},
+        },
+    ),
+    (
+        "major-break",
+        {
+            "packages": [
+                {"name": "express", "ecosystem": "npm", "current_version": "4.18.2",
+                 "latest_version": "5.1.0", "minimal_safe_version": "4.18.3"},
+            ],
+            "staged": {"express": "5.1.0"},
+            "zero_breaking": True,
+        },
+    ),
+    (
+        "license-swap",
+        {
+            "packages": [
+                {"name": "request", "ecosystem": "npm", "current_version": "2.88.2",
+                 "latest_version": "2.88.2", "minimal_safe_version": "2.88.2",
+                 "license": "GPL-3.0",
+                 "alternative": {"replacement": "undici", "ecosystem": "npm"}},
+            ],
+            "block_copyleft": True,
+        },
+    ),
+]
+
+
+@pytest.mark.parametrize("label,payload", RESOLUTION_SCENARIOS)
+def test_every_offered_resolution_clears_its_conflict(api_client, label, payload):
+    first = api_client.post("/api/simulate-upgrade", json=payload)
+    assert first.status_code == 200
+    data = first.json()
+    assert data["conflicts"], f"{label}: scenario must produce a conflict"
+    for conflict in data["conflicts"]:
+        assert conflict["resolutions"], f"{label}/{conflict['id']}: no resolution offered"
+        for resolution in conflict["resolutions"]:
+            assert resolution.get("package"), f"{label}/{resolution['action']}: missing package"
+            applied = api_client.post(
+                "/api/simulate-upgrade", json=_apply_resolution(payload, conflict, resolution)
+            ).json()
+            assert conflict["id"] not in {
+                item["id"] for item in applied["conflicts"]
+            }, f"{label}: {resolution} did not clear {conflict['id']}"
+
+
 def test_simulate_upgrade_rejects_oversized_body(api_client):
     body = json.dumps({"packages": [{"name": "react"}], "padding": "a" * 70000})
     response = api_client.post(
@@ -1969,8 +2400,10 @@ def test_simulate_upgrade_does_not_emit_wildcard_pins(api_client):
     response = api_client.post("/api/simulate-upgrade", json=payload)
     assert response.status_code == 200
     data = response.json()
-    assert data["resolved_commands"]["npm"] == "npm install unpinned"
-    assert "@*" not in data["resolved_commands"]["npm"]
+    # An unpinned row has no verified target, so it is not offered as a safe default.
+    assert data["resolved_commands"]["npm"] == ""
+    assert data["resolved_commands"]["per_package"] == []
+    assert "@*" not in json.dumps(data["resolved_commands"])
 
 
 def test_audit_endpoint_rejects_chunked_oversized_body(api_client):

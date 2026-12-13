@@ -45,30 +45,54 @@ machine; nothing below is estimated.
   `open_advisories` lists findings whose fix is left open by the chosen same-major
   safe version.
 - Peer checks now run on installed versions; latest versions only feed the explicit
-  `MAJOR_BREAK` policy. The TypeScript rule reads the plugin's published
-  `peerDependencies.typescript` range against the TypeScript version. FastAPI 0.100+
-  is correctly accepted with pydantic v1 or v2, and next 15 accepts react 18.2+.
+  `MAJOR_BREAK` policy. The TypeScript rule reads the installed plugin's published
+  `peerDependencies.typescript` range against the TypeScript version and skips a plugin
+  staged to another version whose range was not fetched. FastAPI 0.100+ is correctly
+  accepted with pydantic v1 or v2, and next 15 accepts react 18.2+.
 - Package names and versions are validated with strict npm/PyPI patterns before any
-  install command, including `/api/simulate-upgrade` `staged` / `swaps`; wildcard
-  targets produce an unpinned install line instead of ``@*`` / ``==*``.
+  install command, including `/api/simulate-upgrade` `staged` / `swaps`. OSV package
+  matching uses PEP 503 normalization for PyPI names (`Flask_Cors` matches
+  `flask-cors`), so a normalized name cannot lose its fix. Wildcard targets are never
+  turned into `@*` / `==*` pins.
 - `agent_seed()` now creates a private 0600 seed file with `secrets.token_hex(32)` and
   the health endpoint derives the same address; the public SHA-256 derivation is gone.
-  `build_chat_protocol()` uses `Protocol(spec=chat_protocol_spec)` plus an
-  acknowledgement handler, and the sync test path supplies an event loop.
+  Writes use a temp file plus an atomic hard link, empty/partial files are regenerated,
+  existing permissions are tightened, and a read-only state returns an ephemeral seed
+  instead of a 500. `build_chat_protocol()` uses `Protocol(spec=chat_protocol_spec)`
+  plus an acknowledgement handler, and the sync test path supplies an event loop.
+- ACP replies now carry an **OSV coverage** block: failure, partial hydration,
+  unpinned packages, unhydrated ids and open advisories. “No known CVEs” is only emitted
+  when every package is genuinely clean, the grade is capped at C when coverage is
+  incomplete, and safe commands exclude unchanged or unverified rows. A missing fix is
+  printed as “no fix published” or “fix unknown (not hydrated)”, never as the affected
+  version.
+- The test fixture blocks `socket.socket.connect` in addition to
+  `httpx.AsyncClient.send`, so sync HTTP stacks and uagents transports cannot open a
+  socket either. The workbench no longer loads the third-party
+  `app.merryshipmas.com/u.js` script; `MERRY_SHIPMAS_TELEMETRY_SLOT` is a documented
+  marker and telemetry stays server-side and opt-in.
 
 ## Verification (real output)
 
 ```
-$ ./.venv/bin/python -m pytest -q
-........................................................................ [ 74%]
-.........................                                                [100%]
-97 passed in 0.96s
+$ .venv/bin/python -m pytest -q
+........................................................................ [ 58%]
+....................................................                     [100%]
+124 passed in 1.18s
 ```
 
-The same suite passes with every proxy variable pointed at a dead port
-(`HTTPS_PROXY=HTTP_PROXY=ALL_PROXY=http://127.0.0.1:9`, `NO_PROXY=`), and an autouse
-fixture replaces `httpx.AsyncClient.send` with a hard failure: no test can open a real
-socket.
+The same suite passes with every proxy variable pointed at a dead port; this is the
+verbatim output:
+
+```
+$ env -u NEBIUS_API_KEY -u MS_PROJECT_ID -u MS_INGEST_KEY HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 NO_PROXY= no_proxy= .venv/bin/python -m pytest -q
+........................................................................ [ 58%]
+....................................................                     [100%]
+124 passed in 1.21s
+```
+
+An autouse fixture also replaces `httpx.AsyncClient.send` with a hard failure and blocks
+`socket.socket.connect`, so no test can open a real socket.
 
 Offline CLI:
 
@@ -94,8 +118,9 @@ PatchPilot registration stub
   shipmas ping    : disabled (missing MS_PROJECT_ID/MS_INGEST_KEY)
 ```
 
-Live audit against OSV.dev and the npm registry (no Nebius key, so the narration is the
-deterministic fallback; OSV returned more ids than the 12-detail budget):
+Live audit against OSV.dev and the npm registry (abridged: bash fences, Advisor note and
+Companion workbench line omitted; no Nebius key, so the narration is the deterministic
+fallback; OSV returned more ids than the 12-detail budget):
 
 ```
 $ ./.venv/bin/python -m app.agent --local-test "Audit npm:lodash@4.17.20, axios@0.21.1"
@@ -110,33 +135,56 @@ Source: inline (inline)
 - `axios@0.21.1` **HIGH** CVE-2026-25639 ... · fix `0.30.3`
 - `axios@0.21.1` **MEDIUM** CVE-2026-42034 ... · fix `0.31.1`
 
+**OSV coverage**
+- **Advisory detail incomplete**: hydrated 12 of 28 ids; 16 remain UNKNOWN (fix unknown, not hydrated).
+- `axios`: some advisory details are unhydrated (UNKNOWN).
+- `axios` leaves GHSA-cph5-m8f7-6c5x, GHSA-fvcv-3m26-pcqx, GHSA-hfxv-24rg-xrqf +13 open; fix unknown (not hydrated).
+
 **Copy-paste safe upgrade**
-npm install axios@0.33.0 lodash@4.18.0
+npm install lodash@4.18.0
 Model: deepseek-ai/DeepSeek-V4.1-Flash-1017 | Latency: 0ms | 0.0 tok/s (deterministic fallback: nebius_api_key_missing)
 ```
 
 HTTP surface (uvicorn on 127.0.0.1:8089):
 
 ```
-GET  /                       -> 200, 26203 bytes, text/html, telemetry slot present
+GET  /                       -> 200, 27869 bytes, text/html, telemetry slot present
 GET  /api/health             -> 200, agent_address agent1q2qyxm...n4rkf, nebius_configured=false
-POST /api/audit (live)       -> 200 in 0.689s, grade D, 28 CVEs,
-                                osv_status truncated=true, hydrated=12, unhydrated=16
+POST /api/audit (live)       -> 200 in 2.002s, grade D, 28 CVEs,
+                                osv_status truncated=true, partial=true, hydrated=12,
+                                unhydrated=16, pagination=0;
+                                safe_npm "npm install lodash@4.18.0" (axios is partial and excluded)
 POST /api/simulate-upgrade   -> can_apply=false, PEER_MISMATCH + MAJOR_BREAK,
                                 npm install react@19.0.0 react-dom@18.3.1
 POST /api/audit (70KB body)  -> 413
 ```
 
+The workbench default command block is labelled "verified same-major defaults"; the
+string "safe defaults" no longer appears in the page.
+
 ## Known edges
 
-- `minimal_safe_version` prefers the highest stable fix on the current major. If no
-  same-major fix clears the advisory set it takes the highest required cross-major fix;
-  advisories still open after that choice appear in `open_advisories` rather than being
-  hidden.
+- `minimal_safe_version` is the highest stable fix on the current major and never
+  crosses a major. A cross-major-only fix stays in `open_advisories` and appears only
+  under the clearly labelled `latest_*` commands. Safe commands and the Safe button skip
+  unchanged, unpinned, `partial` and `lookup_failed` rows.
+- An incomplete OSV result (batch failure, unhydrated ids, skipped/unpinned rows, or a
+  `next_page_token`) caps the grade at C even when the arithmetic score would be A/B.
 - Peer rules are a curated list of five ecosystem pairs. Unknown peers and plugins
   without a published peer range are not guessed — they simply do not raise a conflict.
-- `registry_meta` returns `latest_version: None` on a 404, and the safe command then
-  pins the current version instead of suggesting a version that may not exist.
+  A plugin staged to a version other than the installed one is skipped, because its
+  peer range was not fetched.
+- `registry_meta` returns `latest_version: None` on a 404; the row keeps
+  `minimal_safe_version` at the installed version and emits no safe command, instead of
+  suggesting a version that may not exist.
 - The agent's Nebius narration is advisory prose; every number in the reply comes from
   the deterministic engine, never from the model. With no key the reply uses the
   deterministic note and reports `0ms / 0.0 tok/s` because no call was made.
+
+## v1.1.0 (Peer-Feedback Iteration — @erickptydigital)
+
+- **Feedback addressed (`b0045dc0-8516-483f-bb08-f66959930bb8`):** Added an above-the-fold
+  "Why teams run this before every deploy" 3-card value strip explaining the three concrete
+  pre-release jobs (minimal same-major CVE patch pins without breaking callers, peer-conflict
+  simulation before touching lockfiles, and copyleft/deprecated package checks) in plain English.
+- Bumped package `__version__` to `1.1.0` and updated UI regression coverage (`124 passed`).
