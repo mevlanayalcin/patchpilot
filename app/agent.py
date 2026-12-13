@@ -421,7 +421,10 @@ def _coverage_lines(analysis: dict) -> list[str]:
         ]
         above = [pair for pair in fixed_candidates if pair[0] > installed]
         fixed = min(above)[1] if above else (min(fixed_candidates)[1] if fixed_candidates else None)
-        if fixed:
+        has_unhydrated = any(item.get("unhydrated") for item in open_items)
+        if fixed and has_unhydrated:
+            fix_note = f"; nearest known fix `{fixed}` (hydrated advisories only)"
+        elif fixed:
             fix_note = f"; nearest fix `{fixed}`"
         elif all(item.get("unhydrated") for item in selected):
             fix_note = "; fix unknown (not hydrated)"

@@ -768,6 +768,7 @@ async def test_query_osv_batch_skips_wildcard_versions():
 async def test_fetch_registry_meta_npm_and_pypi():
     npm_pkg = PackageSpec(name="lodash", version="4.17.20", ecosystem="npm")
     pypi_pkg = PackageSpec(name="requests", version="2.25.0", ecosystem="pypi")
+    mixed_case = PackageSpec(name="Flask_Cors", version="3.0.10", ecosystem="pypi")
     client = FakeHttpClient(
         get={
             f"{NPM}/lodash/latest": FakeResponse(
@@ -782,6 +783,11 @@ async def test_fetch_registry_meta_npm_and_pypi():
                     }
                 }
             ),
+            # PEP 503 form: the no-redirect client must not be sent to /Flask_Cors.
+            f"{PYPI}/flask-cors/json": FakeResponse(
+                payload={"info": {"version": "6.0.1", "license": "MIT"}}
+            ),
+            f"{PYPI}/redirected/json": FakeResponse(status_code=301),
         }
     )
     npm_meta = await fetch_registry_meta(npm_pkg, client)
@@ -797,6 +803,18 @@ async def test_fetch_registry_meta_npm_and_pypi():
     assert pypi_meta["latest_version"] == "2.32.3"
     assert pypi_meta["license"] == "Apache Software License"
     assert pypi_meta["deprecated"] is None
+
+    mixed_meta = await fetch_registry_meta(mixed_case, client)
+    assert mixed_meta["latest_version"] == "6.0.1"
+    assert any(url.endswith("/flask-cors/json") for _, url in client.calls)
+    assert not any("Flask_Cors" in url for _, url in client.calls)
+
+    # A redirect is not followed by the shared client; it is reported, not chased.
+    redirected = await fetch_registry_meta(
+        PackageSpec(name="Redirected", version="1.0.0", ecosystem="pypi"), client
+    )
+    assert redirected["latest_version"] is None
+    assert redirected["error"] == "registry returned 301"
 
 
 async def test_fetch_registry_meta_reads_installed_eslint_peer_range():
@@ -1905,6 +1923,119 @@ async def test_analyze_packages_marks_paginated_rows_partial():
     assert report["osv_status"]["partial"] is True
     assert report["grade"] == "C"
     assert report["upgrade_commands"]["safe_npm"] == ""
+    # A partial row must not carry a cross-line latest command either.
+    assert not package["install_cmd_latest"]
+
+
+async def test_alias_records_for_one_cve_are_counted_once():
+    package = PackageSpec(name="flask-cors", version="3.0.10", ecosystem="pypi")
+    pysec = {
+        "id": "PYSEC-2024-71",
+        "aliases": ["CVE-2024-6221"],
+        "summary": "same advisory from the PyPA database",
+        "affected": [
+            {
+                "ranges": [
+                    {"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "4.0.2"}]}
+                ]
+            }
+        ],
+    }
+    client = FakeHttpClient(
+        post={
+            OSV_BATCH: FakeResponse(
+                payload={"results": [{"vulns": [{"id": "GHSA-x"}, {"id": "PYSEC-y"}]}]}
+            )
+        },
+        get={
+            f"{OSV_VULN}/GHSA-x": FakeResponse(
+                payload=osv_vuln(
+                    "GHSA-x",
+                    aliases=["CVE-2024-6221"],
+                    severity="HIGH",
+                    fixed="4.0.2",
+                )
+            ),
+            f"{OSV_VULN}/PYSEC-y": FakeResponse(payload=pysec),
+            f"{PYPI}/flask-cors/json": FakeResponse(
+                payload={"info": {"version": "6.0.1", "license": "MIT"}}
+            ),
+        },
+    )
+    report = await analyze_packages([package], client=client)
+    row = report["packages"][0]
+    assert len(row["vulns"]) == 1
+    assert row["vulns"][0]["id"] == "GHSA-x"
+    assert row["vulns"][0]["severity"] == "HIGH"
+    assert report["total_cves"] == 1
+    assert report["unknown_count"] == 0
+
+    # Without alias data an unhydrated twin cannot merge; it stays a separate UNKNOWN id.
+    client = FakeHttpClient(
+        post={
+            OSV_BATCH: FakeResponse(
+                payload={"results": [{"vulns": [{"id": "GHSA-x"}, {"id": "PYSEC-z"}]}]}
+            )
+        },
+        get={
+            f"{OSV_VULN}/GHSA-x": FakeResponse(
+                payload=osv_vuln(
+                    "GHSA-x",
+                    aliases=["CVE-2024-6221"],
+                    severity="HIGH",
+                    fixed="4.0.2",
+                )
+            ),
+            f"{OSV_VULN}/PYSEC-z": FakeResponse(status_code=404),
+            f"{PYPI}/flask-cors/json": FakeResponse(
+                payload={"info": {"version": "6.0.1", "license": "MIT"}}
+            ),
+        },
+    )
+    partial = await analyze_packages([package], client=client)
+    assert len(partial["packages"][0]["vulns"]) == 2
+    assert partial["unknown_count"] == 1
+    assert partial["packages"][0]["findings_status"] == "partial"
+
+    # Disagreeing twins: keep the higher severity and the higher fix, so the safe target
+    # is the conservative one and the score cannot improve by picking the first record.
+    disagree = FakeHttpClient(
+        post={
+            OSV_BATCH: FakeResponse(
+                payload={"results": [{"vulns": [{"id": "GHSA-a"}, {"id": "PYSEC-b"}]}]}
+            )
+        },
+        get={
+            f"{OSV_VULN}/GHSA-a": FakeResponse(
+                payload=osv_vuln(
+                    "GHSA-a",
+                    aliases=["CVE-2024-9999"],
+                    severity="MEDIUM",
+                    fixed="1.0.1",
+                )
+            ),
+            f"{OSV_VULN}/PYSEC-b": FakeResponse(
+                payload=osv_vuln(
+                    "PYSEC-b",
+                    aliases=["CVE-2024-9999"],
+                    severity="HIGH",
+                    fixed="1.2.0",
+                )
+            ),
+            f"{NPM}/x/latest": FakeResponse(
+                payload={"version": "1.2.0", "license": "MIT"}
+            ),
+        },
+    )
+    merged = await analyze_packages(
+        [PackageSpec(name="x", version="1.0.0", ecosystem="npm")], client=disagree
+    )
+    merged_row = merged["packages"][0]
+    assert len(merged_row["vulns"]) == 1
+    assert merged_row["vulns"][0]["severity"] == "HIGH"
+    assert merged_row["vulns"][0]["fixed"] == "1.2.0"
+    assert merged_row["minimal_safe_version"] == "1.2.0"
+    assert merged_row["install_cmd_safe"] == "npm install x@1.2.0"
 
 
 def test_finding_line_never_prints_the_affected_version_as_a_fix():
@@ -2181,6 +2312,12 @@ def test_coverage_nearest_fix_is_numeric_not_list_order():
     assert "nearest fix `0.30.3`" in text
     assert "nearest fix `0.31.1`" not in text
 
+    analysis["packages"][0]["open_advisories"].append(
+        {"id": "GHSA-d", "unhydrated": True}
+    )
+    partial_text = "\n".join(agent._coverage_lines(analysis))
+    assert "nearest known fix `0.30.3` (hydrated advisories only)" in partial_text
+
 
 async def test_agent_reports_osv_failure_instead_of_claiming_clean():
     def boom(**kwargs):
@@ -2265,6 +2402,15 @@ def test_index_serves_workbench_without_login(api_client):
     assert "<script src" not in body
     assert "app.merryshipmas.com/u.js" not in body
     assert "merryshipmas.com/u.js" not in body
+    # align_major stages its cross-line peer target in the cart.
+    assert 'resolution.action === "align_major"' in body
+    assert (
+        'if (resolution.action === "align_major") {\n'
+        "    stageVersion(targetPackage, resolution.target_version);"
+    ) in body
+    # The telemetry badge distinguishes a missing key from an attempted call.
+    assert "no model call was made" in body
+    assert "model output was not used" in body
 
 
 def test_health_reports_runtime_state(api_client):

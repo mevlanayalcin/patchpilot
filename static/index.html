@@ -616,6 +616,12 @@ function applyResolution(conflictIndex, resolutionIndex) {
     resimulate();
     return;
   }
+  // `align_major` deliberately stages a cross-line peer target; the server labels it
+  // "Align ..." and the cart must still show the staged version it will install.
+  if (resolution.action === "align_major") {
+    stageVersion(targetPackage, resolution.target_version);
+    return;
+  }
   stageVersion(targetPackage, resolution.target_version);
 }
 
@@ -663,11 +669,18 @@ async function runAudit() {
     renderCommands();
     el("advisory").textContent = data.advisory || "";
     const telemetry = data.telemetry || {};
-    setBadge(
-      (telemetry.model || "nebius") + " · " + (telemetry.latencyMs || 0) + "ms · "
-      + (telemetry.tokensPerSec || 0).toFixed(1) + " tok/s",
-      telemetry.fallback ? "warn" : "live"
-    );
+    let telemetryText;
+    if (telemetry.fallback) {
+      const reason = telemetry.reason || "unavailable";
+      telemetryText = reason === "nebius_api_key_missing"
+        ? "deterministic fallback (nebius_api_key_missing); no model call was made"
+        : "deterministic fallback (" + reason + "); model output was not used";
+    } else {
+      telemetryText = (telemetry.model || "nebius") + " · "
+        + (telemetry.latencyMs || 0) + "ms · "
+        + (telemetry.tokensPerSec || 0).toFixed(1) + " tok/s";
+    }
+    setBadge(telemetryText, telemetry.fallback ? "warn" : "live");
     setStatus("Audited " + (data.package_count || 0) + " packages · grade " + (data.grade || "F")
       + (data.meta && data.meta.source ? " · source " + data.meta.source : ""));
     await resimulate();

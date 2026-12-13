@@ -75,34 +75,43 @@ machine; nothing below is estimated.
   `app.merryshipmas.com/u.js` script; `MERRY_SHIPMAS_TELEMETRY_SLOT` is a documented
   marker and telemetry stays server-side and opt-in.
 
+- OSV returns one record per advisory source, so a single CVE can arrive as a hydrated
+  GHSA plus a hydrated PYSEC. `_dedupe_vulns` merges records that expose the same CVE
+  alias before counting, scoring and listing open advisories; the higher severity and the
+  higher fix win and both ranges are kept, and a test pins a disagreeing hydrated pair to
+  HIGH / 1.2.0 with the conservative safe command. An unhydrated id exposes no alias data,
+  so it keys by its own id
+  and cannot merge until hydrated: truncated counts are advisory ids and may still contain
+  alias duplicates, which the tests pin to two findings and one UNKNOWN.
+
 ## Verification (real, this machine)
 
-Final suite: 142 tests, run normally and again with every proxy variable pointed at a
-dead port. Both captures are below; the same two blocks are in the delivery packet.
+Final suite: 143 tests, run normally and again with every proxy variable pointed at a
+dead port. Both captures are below.
 
 ```
 $ .venv/bin/python -m pytest -q
 ........................................................................ [ 50%]
-......................................................................   [100%]
-142 passed in 1.54s
+.......................................................................  [100%]
+143 passed in 1.14s
 ```
 
 ```
 $ env -u NEBIUS_API_KEY -u MS_PROJECT_ID -u MS_INGEST_KEY HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 NO_PROXY= no_proxy= .venv/bin/python -m pytest -q
 ........................................................................ [ 50%]
-......................................................................   [100%]
-142 passed in 1.54s
+.......................................................................  [100%]
+143 passed in 1.15s
 ```
 
 Collection count and the selected round-four/five/six tests, verbatim:
 
 ```
 $ .venv/bin/python -m pytest --collect-only -q | tail -1
-142 tests collected in 0.23s
+143 tests collected in 0.19s
 ```
 
 ```
-$ .venv/bin/python -m pytest -v -k "resolution_clears or compound_pip_requirements or non_string_metadata or registry_metadata_text or pagination_only or zero_x or top_findings or summary_reports or fallback_footer or package_cap or allowed_origins or swap_commands or nearest_fix or github_does_not_follow_redirects or incomplete_audit" tests/test_patchpilot.py
+$ .venv/bin/python -m pytest -v -k "resolution_clears or compound_pip_requirements or non_string_metadata or registry_metadata_text or registry_meta or pagination_only or zero_x or top_findings or summary_reports or fallback_footer or package_cap or allowed_origins or swap_commands or nearest_fix or github_does_not_follow_redirects or incomplete_audit or index_serves or alias_records" tests/test_patchpilot.py
 ============================= test session starts ==============================
 platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0 -- /home/dell/.gemini/antigravity/scratch/patchpilot/.venv/bin/python
 cachedir: .pytest_cache
@@ -110,35 +119,40 @@ rootdir: /home/dell/.gemini/antigravity/scratch/patchpilot
 configfile: pytest.ini
 plugins: platformdirs-4.14.10, anyio-4.16.0, asyncio-1.5.0
 asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
-collecting ... collected 142 items / 117 deselected / 25 selected
+collecting ... collected 143 items / 113 deselected / 30 selected
 
-tests/test_patchpilot.py::test_parse_user_input_github_does_not_follow_redirects PASSED [  4%]
-tests/test_patchpilot.py::test_parse_user_input_detects_compound_pip_requirements_as_pypi PASSED [  8%]
-tests/test_patchpilot.py::test_zero_x_peer_alignment_uses_align_major_and_zero_breaking PASSED [ 12%]
-tests/test_patchpilot.py::test_zero_x_safe_targets_stay_on_the_same_minor_line PASSED [ 16%]
-tests/test_patchpilot.py::test_zero_x_safe_command_never_crosses_a_minor PASSED [ 20%]
-tests/test_patchpilot.py::test_top_findings_are_severity_ordered_and_show_the_safe_fix PASSED [ 24%]
-tests/test_patchpilot.py::test_summary_reports_unknown_severities PASSED [ 28%]
-tests/test_patchpilot.py::test_fallback_footer_does_not_claim_a_model_call PASSED [ 32%]
-tests/test_patchpilot.py::test_registry_metadata_text_is_sanitized_before_reply PASSED [ 36%]
-tests/test_patchpilot.py::test_pagination_only_coverage_has_its_own_wording PASSED [ 40%]
-tests/test_patchpilot.py::test_coverage_nearest_fix_is_numeric_not_list_order PASSED [ 44%]
-tests/test_patchpilot.py::test_allowed_origins_follow_public_base PASSED [ 48%]
-tests/test_patchpilot.py::test_audit_endpoint_rejects_more_than_the_package_cap PASSED [ 52%]
-tests/test_patchpilot.py::test_simulate_upgrade_suppresses_swap_commands_when_conflicted PASSED [ 56%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[react-peer-payload0] PASSED [ 60%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[react-dom-staged-alone-payload1] PASSED [ 64%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[types-react-staged-alone-payload2] PASSED [ 68%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[next-react-payload3] PASSED [ 72%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[fastapi-pydantic-payload4] PASSED [ 76%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[types-react-payload5] PASSED [ 80%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[typescript-plugin-payload6] PASSED [ 84%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[major-break-payload7] PASSED [ 88%]
-tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[license-swap-payload8] PASSED [ 92%]
+tests/test_patchpilot.py::test_parse_user_input_github_does_not_follow_redirects PASSED [  3%]
+tests/test_patchpilot.py::test_parse_user_input_detects_compound_pip_requirements_as_pypi PASSED [  6%]
+tests/test_patchpilot.py::test_fetch_registry_meta_npm_and_pypi PASSED   [ 10%]
+tests/test_patchpilot.py::test_fetch_registry_meta_reads_installed_eslint_peer_range PASSED [ 13%]
+tests/test_patchpilot.py::test_fetch_registry_meta_handles_404_and_timeout PASSED [ 16%]
+tests/test_patchpilot.py::test_zero_x_peer_alignment_uses_align_major_and_zero_breaking PASSED [ 20%]
+tests/test_patchpilot.py::test_zero_x_safe_targets_stay_on_the_same_minor_line PASSED [ 23%]
+tests/test_patchpilot.py::test_zero_x_safe_command_never_crosses_a_minor PASSED [ 26%]
+tests/test_patchpilot.py::test_alias_records_for_one_cve_are_counted_once PASSED [ 30%]
+tests/test_patchpilot.py::test_top_findings_are_severity_ordered_and_show_the_safe_fix PASSED [ 33%]
+tests/test_patchpilot.py::test_summary_reports_unknown_severities PASSED [ 36%]
+tests/test_patchpilot.py::test_fallback_footer_does_not_claim_a_model_call PASSED [ 40%]
+tests/test_patchpilot.py::test_registry_metadata_text_is_sanitized_before_reply PASSED [ 43%]
+tests/test_patchpilot.py::test_pagination_only_coverage_has_its_own_wording PASSED [ 46%]
+tests/test_patchpilot.py::test_coverage_nearest_fix_is_numeric_not_list_order PASSED [ 50%]
+tests/test_patchpilot.py::test_index_serves_workbench_without_login PASSED [ 53%]
+tests/test_patchpilot.py::test_allowed_origins_follow_public_base PASSED [ 56%]
+tests/test_patchpilot.py::test_audit_endpoint_rejects_more_than_the_package_cap PASSED [ 60%]
+tests/test_patchpilot.py::test_simulate_upgrade_suppresses_swap_commands_when_conflicted PASSED [ 63%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[react-peer-payload0] PASSED [ 66%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[react-dom-staged-alone-payload1] PASSED [ 70%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[types-react-staged-alone-payload2] PASSED [ 73%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[next-react-payload3] PASSED [ 76%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[fastapi-pydantic-payload4] PASSED [ 80%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[types-react-payload5] PASSED [ 83%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[typescript-plugin-payload6] PASSED [ 86%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[major-break-payload7] PASSED [ 90%]
+tests/test_patchpilot.py::test_every_offered_resolution_clears_its_conflict[license-swap-payload8] PASSED [ 93%]
 tests/test_patchpilot.py::test_simulate_upgrade_rejects_non_string_metadata PASSED [ 96%]
 tests/test_patchpilot.py::test_workbench_marks_partial_osv_grade_with_incomplete_audit_label PASSED [100%]
 
-====================== 25 passed, 117 deselected in 0.37s ======================
+====================== 30 passed, 113 deselected in 0.39s ======================
 ```
 
 An autouse fixture replaces `httpx.AsyncClient.send` with a hard failure and blocks
@@ -189,7 +203,7 @@ Source: inline (inline)
 **OSV coverage**
 - **Advisory detail incomplete**: hydrated 12 of 28 ids; 16 remain UNKNOWN (fix unknown, not hydrated).
 - `axios`: some advisory details are unhydrated (UNKNOWN).
-- `axios` leaves CVE-2026-44495, CVE-2025-62718, CVE-2026-25639 +21 open; nearest fix `0.30.3`.
+- `axios` leaves CVE-2026-44495, CVE-2025-62718, CVE-2026-25639 +21 open; nearest known fix `0.30.3` (hydrated advisories only).
 
 **Copy-paste safe upgrade**
 ```bash
@@ -204,33 +218,52 @@ Model: deterministic fallback (nebius_api_key_missing); no model call was made.
 ````
 
 The same audit with a real Nebius credential supplied only through the environment
-(secret redacted; tail of the reply, findings block identical to the run above):
+(secret redacted; full reply):
 
 ```
 $ NEBIUS_API_KEY=<redacted> ./.venv/bin/python -m app.agent --local-test "Audit npm:lodash@4.17.20, axios@0.21.1"
-...
+### PatchPilot — Dependency & CVE Audit
+**Grade D · Safety 69/100 · 28 CVE(s) · 0 critical (16 unknown) · 2 packages**
+Source: inline (inline)
+
+**Top findings**
+- `axios@0.21.1` **HIGH** CVE-2026-25639 — Axios is Vulnerable to Denial of Service via __proto__ Key in mergeConfig · fix `0.30.3`
+- `lodash@4.17.20` **HIGH** CVE-2021-23337 — Command Injection in lodash · fix `4.17.21`
+- `axios@0.21.1` **HIGH** CVE-2026-42035 — Axios: Header Injection via Prototype Pollution · fix `0.31.1`
+- `lodash@4.17.20` **HIGH** CVE-2026-4800 — lodash vulnerable to Code Injection via _.template imports key names · fix `4.18.0`
+- `axios@0.21.1` **HIGH** CVE-2026-44495 — axios Vulnerable to Credential Theft and Response Hijacking via Prototype Pollution Gadget in Config Merge · fix `0.31.1`
+
+**OSV coverage**
+- **Advisory detail incomplete**: hydrated 12 of 28 ids; 16 remain UNKNOWN (fix unknown, not hydrated).
+- `axios`: some advisory details are unhydrated (UNKNOWN).
+- `axios` leaves CVE-2026-44495, CVE-2025-62718, CVE-2026-25639 +21 open; nearest known fix `0.30.3` (hydrated advisories only).
+
+**Copy-paste safe upgrade**
+```bash
+npm install lodash@4.18.0
+```
+
 **Advisor note**
-The audit is partial: 16 advisories are unhydrated and the OSV detail list is truncated, so the 28 total CVEs and grade D are a floor, not a full picture. Axios 0.21.1 carries three high-severity CVEs fixed only in 0.30.3, 0.31.0 and 0.31.1, all outside its 0.21 minor line, so no same-line safe target exists and the 0.21.1 minimal_safe is not a real fix. Lodash 4.17.20 has two high/medium CVEs fixed in 4.17.21 plus a high CVE fixed in 4.18.0, and its minimal_safe of 4.18.0 is a minor bump within major 4, which is the only same-line target here. Safest path: upgrade lodash to 4.18.0 first, then treat axios as needing a deliberate breaking upgrade to at least 0.31.1 rather than a patch. Re-run the audit with hydration completed before signing off, since the current result is truncated.
+The audit is partial and truncated: 16 advisories were not hydrated, so the real exposure is likely higher than the 28 CVEs shown. Axios 0.21.1 is the top risk, with HIGH-severity CVE-2026-44495 and CVE-2026-25639 fixed only in 0.30.3 and 0.31.1, which are outside its 0.21 release line, so no same-line safe target exists and the upgrade must be treated as breaking. Lodash 4.17.20 has a same-line safe target of 4.18.0, which covers CVE-2026-4800 plus the two 4.17.21 fixes, so upgrade there first. For axios, plan a deliberate jump to 0.31.1 or later and retest, since the audit cannot confirm safety beyond the same-line rule. Re-run the audit with hydration completed before treating any target as safe.
 
 Companion workbench: http://localhost:8000
-Model: deepseek-ai/DeepSeek-V4.1-Flash-1017 | Latency: 2590ms | 92.7 tok/s
+Model: deepseek-ai/DeepSeek-V4.1-Flash-1017 | Latency: 1920ms | 106.2 tok/s
 ```
 
 HTTP surface (uvicorn on 127.0.0.1:8089):
 
 ```
-GET  /                       -> 200, 29710 bytes, text/html, telemetry slot present
-GET  /api/health             -> 200, agent_address agent1qgp07...y79f85, nebius_configured=false,
-                                max_packages=20
-POST /api/audit (live)       -> 200 in 2.084s, grade D, 28 CVEs, 0 critical, 16 unknown,
-                                osv_status truncated=true, partial=true, hydrated=12,
-                                unhydrated=16, pagination=0;
-                                axios minimal_safe=0.21.1 (partial, excluded);
-                                safe_npm "npm install lodash@4.18.0"
-POST /api/simulate-upgrade   -> can_apply=false, commands_suppressed=true,
-                                PEER_MISMATCH + MAJOR_BREAK; resolved npm "";
+GET  /                       -> 200, 30784 bytes, text/html; charset=utf-8, telemetry slot present
+GET  /api/health             -> 200, agent_address agent1qgp07n5...y79f85, nebius_configured=false, max_packages=20
+POST /api/audit (live)       -> 200 in 0.695s, grade D, 28 CVEs, 0 critical, 16 unknown,
+                                osv_status truncated=true, partial=true, hydrated=12, unhydrated=16, pagination=0;
+                                axios minimal_safe=0.21.1 (partial, install_cmd_latest=None);
+                                safe_npm 'npm install lodash@4.18.0'
+POST /api/simulate-upgrade   -> 200, can_apply=false, commands_suppressed=true,
+                               MAJOR_BREAK+PEER_MISMATCH; resolved npm '';
                                 swaps_applied [{"from":"request","to":"undici","command":""}]
 POST /api/audit (70KB body)  -> 413
+
 ```
 
 Static asset check, tied to the shipped file rather than a hand-made copy:
@@ -247,8 +280,8 @@ inline scripts: 1
 $ node --check /tmp/opencode/patchpilot-static.js
 (no output, exit 0)
 $ sha256sum static/index.html /tmp/opencode/patchpilot-static.js
-40656a5fd4bfa5baad1545445cd72309ba7e48530837526f982be1aed27dbb61  static/index.html
-1ba91231fe4e52f19510565f63a948e57a4fd15ec49aa49b2cdb0abc46603ccc  /tmp/opencode/patchpilot-static.js
+07bf44076a9912bdb2a1cc7d0a3820deaeb405b167d46dfe5177c549f1cf590b  static/index.html
+400f706b82fce03272e5987e2bf53d5fca2a949e5cd0c93c3b4db8087d2ecd7d  /tmp/opencode/patchpilot-static.js
 ```
 
 The workbench default command block is labelled "verified same-release-line defaults"; the
@@ -275,9 +308,11 @@ command pane says the command is blocked instead of printing one.
   suggesting a version that may not exist.
 - The agent's Nebius narration is advisory prose and is not authoritative: the header,
   grade, findings, telemetry and commands are computed by the deterministic engine, and
-  the model never supplies them. In the real-Nebius transcript above the narration rounds the axios
-  fix up to `0.31.0`, while the deterministic finding rows read `0.30.3`, `0.31.1` and
-  `0.31.1`. A missing key prints "no model call was made"; an attempted or failed call
+  the model never supplies them. The model's text is not used to compute the header,
+  grade, findings or commands: an earlier run cited a
+  HIGH axios fix at `0.31.0` that does not appear among the deterministic HIGH rows, and
+  the fresh run above happens to cite `0.30.3`/`0.31.1`; neither is used to compute the
+  header, findings or commands. A missing key prints "no model call was made"; an attempted or failed call
   prints "model output was not used", and neither prints a model name or tok/s figure.
   A real call reports the measured latency and tokens per second.
 
@@ -293,6 +328,8 @@ command pane says the command is blocked instead of printing one.
 
 - **Feedback addressed (`@syrex1013`):** Added an explicit `Incomplete audit` warning badge next
   to the `Grade` chip in `static/index.html` whenever OSV advisory hydration or lookup is partial.
-- **Fetch.ai Agentverse & ASI:One:** Registered `@patchpilot` (`agent1qf52...x7ukded`) as a live
-  `mailbox` agent with `AgentChatProtocol v0.3.0`, verified live `ChatAcknowledgement` (1.55s) and
-  full OSV + Nebius `DeepSeek-V4.1-Flash-1017` reply (4.36s, 101.4 tok/s), and wired `ASI1_URL`.
+- **Fetch.ai Agentverse & ASI:One:** The submission operator reported a live mailbox
+  round-trip and ASI:One chat for the deployed instance, whose per-host seed derives
+  `agent1qf52...x7ukded`. This packet does not reproduce that transcript, and the local
+  durable seed derives `agent1qgp07...y79f85` as shown by `register_stub.py` and
+  `/api/health` above. No latency or token figure from that report is used as evidence.

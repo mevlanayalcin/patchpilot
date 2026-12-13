@@ -102,6 +102,13 @@ Follow-ups the agent answers: `safe only`, `alternatives`, `commands`,
 - **An incomplete OSV result cannot earn an A or B grade.** When the batch fails, a
   package is unpinned/unverified, the detail budget truncates advisories, or OSV
   returns a `next_page_token`, the safety score is capped at grade **C**.
+- **Alias de-duplication is bounded by hydration.** OSV returns one record per advisory
+  source, so the same CVE can arrive as a GHSA and a PYSEC. Records that expose the same
+  CVE alias are merged before counting and scoring, and a disagreement keeps the higher
+  severity and the higher fix (both ranges are retained). An unhydrated id has no alias data,
+  so it stays a separate `UNKNOWN` until hydrated and a truncated count can still include
+  alias duplicates. The count is therefore advisory ids, not a guaranteed unique-CVE
+  count, while coverage is incomplete.
 - **OSV coverage is explicit.** `osv_status` reports whether the batch succeeded,
   how many versions were skipped (`*` ranges), how many details were hydrated,
   whether the top-12 detail budget truncated the list, and whether OSV returned a

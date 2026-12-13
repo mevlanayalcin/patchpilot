@@ -658,7 +658,10 @@ async def fetch_registry_meta(pkg: PackageSpec, client: httpx.AsyncClient) -> di
                 meta["peer_typescript_latest"] = latest_peer_typescript
             return meta
 
-        url = f"{PYPI_REGISTRY_URL}/{quote(pkg.name, safe='')}/json"
+        # PyPI's JSON API redirects non-canonical names; use the PEP 503 form so the
+        # no-redirect client still reaches the package.
+        pypi_name = _normalized_package_name(pkg.name, "pypi")
+        url = f"{PYPI_REGISTRY_URL}/{quote(pypi_name, safe='')}/json"
         response = await client.get(url, timeout=REGISTRY_TIMEOUT)
         if response.status_code != 200:
             return _registry_fallback(pkg, f"registry returned {response.status_code}")
@@ -1368,6 +1371,52 @@ def _grade(score: int) -> str:
     return "F"
 
 
+def _dedupe_vulns(vulns: list[dict]) -> list[dict]:
+    """Collapse GHSA/PYSEC records that describe the same CVE.
+
+    OSV returns one record per advisory source, so a single CVE can arrive as a hydrated
+    GHSA plus a hydrated PYSEC. Records that expose the same CVE alias merge; the first
+    record keeps its position, while the higher severity and the higher fix win, and both
+    records' ranges are retained so the safe-target logic sees every fix. A record without
+    alias data (typically an unhydrated id) keys by its own id, so it cannot merge until it
+    is hydrated; truncated audits can therefore still count alias duplicates.
+    """
+    merged: dict[str, dict] = {}
+    order: list[str] = []
+    for vuln in vulns:
+        if not isinstance(vuln, dict):
+            continue
+        key = str(vuln.get("cve") or vuln.get("id") or "").strip().upper()
+        if not key:
+            continue
+        if key not in merged:
+            merged[key] = dict(vuln)
+            order.append(key)
+            continue
+        current = merged[key]
+        severity = vuln.get("severity")
+        if SEVERITY_ORDER.get(str(severity or "").upper(), 0) > SEVERITY_ORDER.get(
+            str(current.get("severity") or "").upper(), 0
+        ):
+            current["severity"] = severity
+        fixed = vuln.get("fixed")
+        if fixed and is_safe_version(str(fixed)):
+            if not current.get("fixed") or parse_semver(str(fixed)) > parse_semver(
+                str(current["fixed"])
+            ):
+                current["fixed"] = fixed
+        if vuln.get("ranges"):
+            current["ranges"] = list(current.get("ranges") or []) + list(vuln["ranges"])
+        if not vuln.get("unhydrated"):
+            current["unhydrated"] = False
+        aliases = {str(item) for item in (current.get("aliases") or []) if item} | {
+            str(item) for item in (vuln.get("aliases") or []) if item
+        }
+        if aliases:
+            current["aliases"] = sorted(aliases)
+    return [merged[key] for key in order]
+
+
 def _build_rows(
     packages: list[PackageSpec],
     osv_map: dict[tuple[str, str], list[dict]],
@@ -1379,7 +1428,7 @@ def _build_rows(
     paginated = set((osv_status or {}).get("pagination_packages") or [])
     for pkg in packages:
         meta = registry.get(pkg.name) or _registry_fallback(pkg)
-        vulns = list(osv_map.get((pkg.name, pkg.ecosystem)) or [])
+        vulns = _dedupe_vulns(list(osv_map.get((pkg.name, pkg.ecosystem)) or []))
         raw_latest = meta.get("latest_version")
         latest = str(raw_latest).strip() if raw_latest is not None else None
         if latest and not is_safe_version(latest):
@@ -1500,7 +1549,11 @@ def _build_rows(
                 "peer_typescript": meta.get("peer_typescript"),
                 "peer_typescript_latest": meta.get("peer_typescript_latest"),
                 "install_cmd_safe": install_safe,
-                "install_cmd_latest": _install_command(pkg.ecosystem, pkg.name, latest),
+                "install_cmd_latest": (
+                    _install_command(pkg.ecosystem, pkg.name, latest)
+                    if findings_status in {"clean", "findings"} and latest
+                    else None
+                ),
                 "registry_error": registry_error,
             }
         )
