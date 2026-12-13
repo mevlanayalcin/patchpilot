@@ -1,0 +1,126 @@
+# PatchPilot
+
+Dependency CVE, license and safe-upgrade specialist. It reads a `package.json`, a
+`requirements.txt`, a GitHub repository URL or an inline package list, checks every
+pinned version against OSV.dev and the npm/PyPI registries, and returns a graded
+report with a copy-paste upgrade command that does not silently cross a major
+version.
+
+Three surfaces, one engine:
+
+| Surface | Entry point |
+| --- | --- |
+| Fetch.ai uAgents ACP chat agent (ASI:One) | `app/agent.py` |
+| FastAPI workbench with staging cart and conflict resolver | `app/main.py` + `static/index.html` |
+| Local CLI audit | `python -m app.agent --local-test "..."` |
+
+Author: [@mevlanayalcin](https://github.com/mevlanayalcin)
+
+## Local run
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env          # fill NEBIUS_API_KEY if you want live narration
+```
+
+Run the agent (needs `AGENT_SEED` for a stable address):
+
+```bash
+python -m app.agent
+```
+
+Run the workbench:
+
+```bash
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+# open http://localhost:8000
+```
+
+Print registration details without contacting the network:
+
+```bash
+python register_stub.py
+```
+
+One audit with no mailbox and no browser:
+
+```bash
+python -m app.agent --local-test "Audit npm:lodash@4.17.20, axios@0.21.1, jsonwebtoken@8.5.1"
+```
+
+## Tests
+
+```bash
+pytest -v
+```
+
+Every HTTP call and every model call is faked; the suite runs offline. `pytest.ini`
+sets `asyncio_mode = auto`, so async tests need no decorator.
+
+## 30-second judge walkthrough
+
+1. `uvicorn app.main:app` and open `http://localhost:8000` — no login, no cookie wall.
+2. Click **Vulnerable Node/Express Stack**, press **Run audit**. The table fills with
+   CVEs, fixed versions, licenses and the Nebius runtime badge fills with the measured
+   `latencyMs` / `tokensPerSec` of that request.
+3. Stage a package with **Safe**, then flip **Zero Breaking Changes** and stage
+   **Latest** instead — the conflict resolver returns `MAJOR_BREAK` with pin / swap /
+   rollback options. Undo and redo replay the staging history.
+4. Click **Peer-Conflict React 18/19 Demo** and run it: `react 19` against
+   `react-dom 18` produces a `PEER_MISMATCH` before any upgrade is staged.
+5. Copy the one-line prompt card and send it to the agent on ASI:One.
+
+One-line ASI:One prompt:
+
+```
+Audit npm:lodash@4.17.20, axios@0.21.1, jsonwebtoken@8.5.1
+```
+
+Follow-ups the agent answers: `safe only`, `alternatives`, `commands`,
+`compare lodash vs axios`, `help`.
+
+## What the numbers mean
+
+- **Safety score** starts at 100 and subtracts per finding: `CRITICAL` -25, `HIGH` -14,
+  `MEDIUM` -8, `LOW` -3, deprecated package -8, copyleft license -6, unknown license -2,
+  major bump required -3, each conflict -4 (capped at five conflicts). Grade is
+  A >= 90, B >= 80, C >= 70, D >= 60, otherwise F.
+- **`minimal_safe_version`** is the highest stable fix that applies to the pinned
+  version, preferring a fix on the current major so a patch does not silently become a
+  major upgrade. Pre-release fixes are never recommended; with no advisory it is the
+  latest release on the current major.
+- **Nebius telemetry** is measured per request: `latencyMs` is wall-clock time around
+  the completion and `tokensPerSec` is `completion_tokens / latency`. When the model is
+  unavailable the report says `fallback` with the reason and `0.0 tok/s`; nothing is
+  estimated or invented.
+
+## HTTP API
+
+| Route | Body | Returns |
+| --- | --- | --- |
+| `GET /` | — | the workbench (`static/index.html`) |
+| `GET /api/health` | — | version, agent address, Agentverse/ASI:One links, Nebius state |
+| `POST /api/audit` | `{"input", "zero_breaking", "block_copyleft"}` | full report + `telemetry` |
+| `POST /api/simulate-upgrade` | `{"packages", "staged", "swaps", "zero_breaking", "block_copyleft"}` | `conflicts`, `resolved_commands`, `swaps_applied`, `can_apply` |
+
+Bodies over 64KB get `413`, including chunked uploads without a `Content-Length`.
+
+## Limits
+
+- At most 20 packages per audit, and only the pinned/declared version is queried
+  (`*` ranges are skipped by OSV).
+- GitHub input is limited to `https://github.com/<owner>/<repo>`; the fetcher only
+  touches `raw.githubusercontent.com` for `main`/`master` plus `package.json` or
+  `requirements.txt`, with redirects disabled and a 64KB read cap.
+- API bodies are capped at 64KB (`413` beyond that).
+- Upstream timeouts: OSV batch 4s, OSV details 3s, registries 3.5s, LLM 8s, agent
+  SLA 15s. Any failure degrades to a deterministic answer instead of an error page.
+
+## Privacy
+
+The optional usage ping sends only `u_<24 hex chars>`, an HMAC-SHA256 of
+`project:channel:sender` keyed with the ingest key. Raw sender ids are never logged or
+transmitted, and the ping is disabled unless `MS_PROJECT_ID` and `MS_INGEST_KEY` are
+set. It never fires under pytest.
