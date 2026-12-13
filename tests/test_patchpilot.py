@@ -809,8 +809,8 @@ async def test_analyze_packages_full_report():
     assert report["safety_score"] == 73
     assert report["risk_score"] == 27
     assert report["grade"] == "C"
-    assert report["upgrade_commands"]["safe_npm"] == "npm install express@4.18.2 lodash@4.17.21"
-    assert report["upgrade_commands"]["safe_pypi"] == "pip install ghost==1.0.0 requests==2.31.0"
+    assert report["upgrade_commands"]["safe_npm"] == "npm install lodash@4.17.21"
+    assert report["upgrade_commands"]["safe_pypi"] == "pip install requests==2.31.0"
     assert report["conflicts"] == []
 
 
@@ -1577,7 +1577,7 @@ def test_health_reports_runtime_state(api_client):
     assert response.status_code == 200
     payload = response.json()
     assert payload["status"] == "ok"
-    assert payload["version"] == "1.0.0"
+    assert payload["version"] == "1.0.1"
     assert payload["agent_name"] == "patchpilot"
     assert payload["agent_address"].startswith("agent1q")
     assert len(payload["agent_address"]) == 65

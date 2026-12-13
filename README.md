@@ -25,7 +25,8 @@ pip install -r requirements.txt
 cp .env.example .env          # fill NEBIUS_API_KEY if you want live narration
 ```
 
-Run the agent (needs `AGENT_SEED` for a stable address):
+Run the agent (a private 0600 seed file is created on first use; set `AGENT_SEED` to
+override it):
 
 ```bash
 python -m app.agent
@@ -84,13 +85,20 @@ Follow-ups the agent answers: `safe only`, `alternatives`, `commands`,
 ## What the numbers mean
 
 - **Safety score** starts at 100 and subtracts per finding: `CRITICAL` -25, `HIGH` -14,
-  `MEDIUM` -8, `LOW` -3, deprecated package -8, copyleft license -6, unknown license -2,
-  major bump required -3, each conflict -4 (capped at five conflicts). Grade is
-  A >= 90, B >= 80, C >= 70, D >= 60, otherwise F.
+  `MEDIUM` -8, `LOW` -3, an unqueried/failed OSV lookup (`UNKNOWN`) -6, deprecated
+  package -8, copyleft license -6, unknown license -2, major bump required -3, each
+  conflict -4 (capped at five conflicts). Grade is A >= 90, B >= 80, C >= 70, D >= 60,
+  otherwise F.
 - **`minimal_safe_version`** is the highest stable fix that applies to the pinned
   version, preferring a fix on the current major so a patch does not silently become a
   major upgrade. Pre-release fixes are never recommended; with no advisory it is the
-  latest release on the current major.
+  latest release on the current major. Advisories whose only fix is left open by that
+  choice are listed in `open_advisories` instead of being hidden.
+- **OSV coverage is explicit.** `osv_status` reports whether the batch succeeded,
+  how many versions were skipped (`*` ranges), how many details were hydrated, and
+  whether the top-12 detail budget truncated the list. Advisories beyond the budget stay
+  in `vulns` as `UNKNOWN`/`unhydrated`, never silently CLEAN; a failed lookup marks the
+  package `lookup_failed`.
 - **Nebius telemetry** is measured per request: `latencyMs` is wall-clock time around
   the completion and `tokensPerSec` is `completion_tokens / latency`. When the model is
   unavailable the report says `fallback` with the reason and `0.0 tok/s`; nothing is
@@ -102,7 +110,7 @@ Follow-ups the agent answers: `safe only`, `alternatives`, `commands`,
 | --- | --- | --- |
 | `GET /` | — | the workbench (`static/index.html`) |
 | `GET /api/health` | — | version, agent address, Agentverse/ASI:One links, Nebius state |
-| `POST /api/audit` | `{"input", "zero_breaking", "block_copyleft"}` | full report + `telemetry` |
+| `POST /api/audit` | `{"input", "zero_breaking", "block_copyleft"}` | full report (`osv_status`, `open_advisories`) + `telemetry` |
 | `POST /api/simulate-upgrade` | `{"packages", "staged", "swaps", "zero_breaking", "block_copyleft"}` | `conflicts`, `resolved_commands`, `swaps_applied`, `can_apply` |
 
 Bodies over 64KB get `413`, including chunked uploads without a `Content-Length`.
@@ -110,7 +118,9 @@ Bodies over 64KB get `413`, including chunked uploads without a `Content-Length`
 ## Limits
 
 - At most 20 packages per audit, and only the pinned/declared version is queried
-  (`*` ranges are skipped by OSV).
+  (`*` ranges are skipped by OSV). One batch call feeds at most 12 detail lookups,
+  spread round-robin across packages; every remaining id stays visible as
+  `UNKNOWN`/`unhydrated`.
 - GitHub input is limited to `https://github.com/<owner>/<repo>`; the fetcher only
   touches `raw.githubusercontent.com` for `main`/`master` plus `package.json` or
   `requirements.txt`, with redirects disabled and a 64KB read cap.

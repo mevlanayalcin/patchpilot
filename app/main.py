@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, ValidationError
 from app import __version__
 from app.advisory import analyze_packages, detect_conflicts, license_risk
 from app.nebius_client import NebiusClient
-from app.parsers import parse_user_input
+from app.parsers import is_safe_package_name, is_safe_version, parse_user_input
 from app.telemetry import telemetry_status
 
 MAX_BODY_BYTES = 64 * 1024
@@ -56,8 +56,18 @@ class SimulateUpgradeRequest(BaseModel):
 
 
 def derive_agent_address(seed: str | None = None) -> str | None:
-    """Derive the Fetch.ai address from AGENT_SEED without any network access."""
-    value = seed if seed is not None else os.getenv("AGENT_SEED", "")
+    """Derive the Fetch.ai address without network access.
+
+    ``AGENT_SEED`` wins; otherwise the same persisted private seed the agent uses is
+    read so the workbench advertises the identity the agent will actually register.
+    """
+    value = seed
+    if value is None:
+        value = os.getenv("AGENT_SEED", "")
+        if not (value or "").strip():
+            from app.agent import agent_seed
+
+            value = agent_seed()
     value = (value or "").strip()
     if not value:
         return None
@@ -184,19 +194,36 @@ def _advisory_prompt(report: dict, meta: dict) -> str:
     )
 
 
+def _safe_version(value: Any, field: str) -> str:
+    text = str(value if value is not None else "").strip()
+    if not is_safe_version(text):
+        raise HTTPException(status_code=400, detail=f"unsafe {field}")
+    return text
+
+
 def _normalize_analysis_row(raw: dict[str, Any]) -> dict:
     name = str(raw.get("name") or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail="every package needs a name")
     ecosystem = raw.get("ecosystem") if raw.get("ecosystem") in {"npm", "pypi"} else "npm"
-    current = str(raw.get("current_version") or raw.get("version") or "*")
+    if not is_safe_package_name(name, ecosystem):
+        raise HTTPException(status_code=400, detail=f"unsafe package name: {name!r}")
+    current = _safe_version(
+        raw.get("current_version") or raw.get("version") or "*", "current_version"
+    )
+    latest = raw.get("latest_version")
+    if latest not in (None, ""):
+        latest = _safe_version(latest, "latest_version")
+    else:
+        latest = None
+    minimal = _safe_version(raw.get("minimal_safe_version") or current, "minimal_safe_version")
     license_name = raw.get("license") if isinstance(raw.get("license"), str) else None
     return {
         "name": name,
         "ecosystem": ecosystem,
         "current_version": current,
-        "latest_version": raw.get("latest_version"),
-        "minimal_safe_version": raw.get("minimal_safe_version") or current,
+        "latest_version": latest,
+        "minimal_safe_version": minimal,
         "major_bump": bool(raw.get("major_bump")),
         "license": license_name,
         "license_risk": raw.get("license_risk") or license_risk(license_name),
@@ -204,6 +231,7 @@ def _normalize_analysis_row(raw: dict[str, Any]) -> dict:
         "vulns": raw.get("vulns") or [],
         "severity": raw.get("severity") or "CLEAN",
         "alternative": _normalize_alternative(raw.get("alternative")),
+        "peer_typescript": raw.get("peer_typescript"),
     }
 
 
@@ -233,14 +261,27 @@ def _resolved_commands(rows: list[dict], staged: dict[str, str]) -> dict:
     pypi: list[str] = []
     for row in sorted(rows, key=lambda item: item["name"]):
         target = staged.get(row["name"]) or row.get("minimal_safe_version") or row["current_version"]
-        target = str(target)
-        if row["ecosystem"] == "npm":
+        target = str(target).strip()
+        if not target or target == "*":
+            command = (
+                f"npm install {row['name']}"
+                if row["ecosystem"] == "npm"
+                else f"pip install {row['name']}"
+            )
+            token = row["name"]
+        elif row["ecosystem"] == "npm":
             command = f"npm install {row['name']}@{target}"
-            npm.append(f"{row['name']}@{target}")
+            token = f"{row['name']}@{target}"
         else:
             command = f"pip install {row['name']}=={target}"
-            pypi.append(f"{row['name']}=={target}")
-        per_package.append({"name": row["name"], "target_version": target, "command": command})
+            token = f"{row['name']}=={target}"
+        if row["ecosystem"] == "npm":
+            npm.append(token)
+        else:
+            pypi.append(token)
+        per_package.append(
+            {"name": row["name"], "target_version": target or "*", "command": command}
+        )
     return {
         "npm": f"npm install {' '.join(npm)}" if npm else "",
         "pypi": f"pip install {' '.join(pypi)}" if pypi else "",
@@ -332,11 +373,21 @@ async def simulate_upgrade(request: Request) -> dict:
         raise HTTPException(status_code=422, detail="invalid simulate-upgrade request") from exc
     rows = [_normalize_analysis_row(item) for item in body.packages]
     by_name = {row["name"]: row for row in rows}
-    swaps = {
-        name: str(target).strip()
-        for name, target in body.swaps.items()
-        if name in by_name and str(target).strip()
-    }
+    for name, target in body.staged.items():
+        if not is_safe_version(str(target).strip()):
+            raise HTTPException(
+                status_code=400, detail=f"unsafe staged version for {name!r}"
+            )
+    swaps: dict[str, str] = {}
+    for name, target in body.swaps.items():
+        value = str(target).strip()
+        if not value:
+            continue
+        if name not in by_name:
+            continue
+        if not is_safe_package_name(value, by_name[name]["ecosystem"]):
+            raise HTTPException(status_code=400, detail=f"unsafe swap target for {name!r}")
+        swaps[name] = value
     active_rows = [row for row in rows if row["name"] not in swaps]
     conflicts = detect_conflicts(
         active_rows, body.staged, body.zero_breaking, body.block_copyleft

@@ -39,18 +39,36 @@ machine; nothing below is estimated.
   `fastapi`, and so on).
 - Findings were dominated by one package (five axios rows, no lodash). The reply now
   emits one advisory per package first, then fills the remaining slots.
+- Review hardening: OSV detail hydration is round-robin and keeps every unhydrated id
+  as an `UNKNOWN` finding with `osv_status` counters; OSV failure, non-200 and `*`
+  versions are reported (`lookup_failed`, `skipped_unpinned`) instead of CLEAN.
+  `open_advisories` lists findings whose fix is left open by the chosen same-major
+  safe version.
+- Peer checks now run on installed versions; latest versions only feed the explicit
+  `MAJOR_BREAK` policy. The TypeScript rule reads the plugin's published
+  `peerDependencies.typescript` range against the TypeScript version. FastAPI 0.100+
+  is correctly accepted with pydantic v1 or v2, and next 15 accepts react 18.2+.
+- Package names and versions are validated with strict npm/PyPI patterns before any
+  install command, including `/api/simulate-upgrade` `staged` / `swaps`; wildcard
+  targets produce an unpinned install line instead of ``@*`` / ``==*``.
+- `agent_seed()` now creates a private 0600 seed file with `secrets.token_hex(32)` and
+  the health endpoint derives the same address; the public SHA-256 derivation is gone.
+  `build_chat_protocol()` uses `Protocol(spec=chat_protocol_spec)` plus an
+  acknowledgement handler, and the sync test path supplies an event loop.
 
 ## Verification (real output)
 
 ```
-$ ./.venv/bin/python -m pytest -v
-...
-============================== 82 passed in 0.66s ==============================
+$ ./.venv/bin/python -m pytest -q
+........................................................................ [ 74%]
+.........................                                                [100%]
+97 passed in 0.96s
 ```
 
 The same suite passes with every proxy variable pointed at a dead port
-(`HTTPS_PROXY=HTTP_PROXY=ALL_PROXY=http://127.0.0.1:9`, `NO_PROXY=`), which is the
-offline proof: no test opens a real socket.
+(`HTTPS_PROXY=HTTP_PROXY=ALL_PROXY=http://127.0.0.1:9`, `NO_PROXY=`), and an autouse
+fixture replaces `httpx.AsyncClient.send` with a hard failure: no test can open a real
+socket.
 
 Offline CLI:
 
@@ -62,46 +80,63 @@ $ ./.venv/bin/python -m app.agent --local-test "help"
 ...
 ```
 
-Registration stub:
+Registration stub (private seed persisted at `PATCHPILOT_SEED_FILE`):
 
 ```
-$ ./.venv/bin/python register_stub.py
-  agent address   : agent1q2wkgmctff8th40p484kga0cvtkp08gmmrvgls76uukm5nh5wdlfjs62q6t
-  agentverse      : https://agentverse.ai/agents/details/agent1q2wkgmctff8th40p484kga0cvtkp08gmmrvgls76uukm5nh5wdlfjs62q6t/profile
-  asi:one handle  : https://asi1.ai/chat?handle=patchpilot
+$ PATCHPILOT_SEED_FILE=/tmp/opencode/patchpilot-live-seed ./.venv/bin/python register_stub.py
+PatchPilot registration stub
+  agent name      : patchpilot
+  agent address   : agent1q2qyxmxvngappvwtx3j2f9wmm6t6j0720pp8v8ppu72cq5gmcx6370n4rkf
+  mailbox         : true
+  agentverse      : https://agentverse.ai/agents/details/agent1q2qyxmxvngappvwtx3j2f9wmm6t6j0720pp8v8ppu72cq5gmcx6370n4rkf/profile
+  asi:one handle  : (set NEXT_PUBLIC_FETCH_HANDLE after claiming handle)
   nebius          : not configured (set NEBIUS_API_KEY)
   shipmas ping    : disabled (missing MS_PROJECT_ID/MS_INGEST_KEY)
 ```
 
 Live audit against OSV.dev and the npm registry (no Nebius key, so the narration is the
-deterministic fallback):
+deterministic fallback; OSV returned more ids than the 12-detail budget):
 
 ```
 $ ./.venv/bin/python -m app.agent --local-test "Audit npm:lodash@4.17.20, axios@0.21.1"
-**Grade D · Safety 69/100 · 12 CVE(s) · 0 critical · 2 packages**
+### PatchPilot — Dependency & CVE Audit
+**Grade D · Safety 69/100 · 28 CVE(s) · 0 critical · 2 packages**
+Source: inline (inline)
+
+**Top findings**
 - `axios@0.21.1` **HIGH** CVE-2026-44495 ... · fix `0.31.1`
 - `lodash@4.17.20` **MEDIUM** CVE-2020-28500 ... · fix `4.17.21`
+- `axios@0.21.1` **MEDIUM** CVE-2025-62718 ... · fix `0.31.0`
+- `axios@0.21.1` **HIGH** CVE-2026-25639 ... · fix `0.30.3`
+- `axios@0.21.1` **MEDIUM** CVE-2026-42034 ... · fix `0.31.1`
+
+**Copy-paste safe upgrade**
 npm install axios@0.33.0 lodash@4.18.0
-Model: deepseek-ai/DeepSeek-V4.1-Flash-1017 | Latency: 1ms | 0.0 tok/s (deterministic fallback: nebius_api_key_missing)
+Model: deepseek-ai/DeepSeek-V4.1-Flash-1017 | Latency: 0ms | 0.0 tok/s (deterministic fallback: nebius_api_key_missing)
 ```
 
-HTTP surface (uvicorn on 127.0.0.1:8077):
+HTTP surface (uvicorn on 127.0.0.1:8089):
 
 ```
-GET  /                       -> 200, 24736 bytes, text/html, telemetry slot present
-GET  /api/health             -> {"status":"ok","version":"1.0.0","agent_name":"patchpilot", ...}
-POST /api/simulate-upgrade   -> can_apply=false, PEER_MISMATCH + MAJOR_BREAK with pin/rollback targets
+GET  /                       -> 200, 26203 bytes, text/html, telemetry slot present
+GET  /api/health             -> 200, agent_address agent1q2qyxm...n4rkf, nebius_configured=false
+POST /api/audit (live)       -> 200 in 0.689s, grade D, 28 CVEs,
+                                osv_status truncated=true, hydrated=12, unhydrated=16
+POST /api/simulate-upgrade   -> can_apply=false, PEER_MISMATCH + MAJOR_BREAK,
+                                npm install react@19.0.0 react-dom@18.3.1
 POST /api/audit (70KB body)  -> 413
-POST /api/audit (live)       -> 200 in 0.94s, grade D, 12 CVEs, telemetry fallback=true
 ```
 
 ## Known edges
 
-- `minimal_safe_version` is the highest reported fix, so it can jump several minors; it
-  never crosses a major unless every advisory is only fixed there.
-- Peer rules are a curated list of five ecosystems pairs. Unknown peers are not guessed —
-  they simply do not raise a conflict.
+- `minimal_safe_version` prefers the highest stable fix on the current major. If no
+  same-major fix clears the advisory set it takes the highest required cross-major fix;
+  advisories still open after that choice appear in `open_advisories` rather than being
+  hidden.
+- Peer rules are a curated list of five ecosystem pairs. Unknown peers and plugins
+  without a published peer range are not guessed — they simply do not raise a conflict.
 - `registry_meta` returns `latest_version: None` on a 404, and the safe command then
   pins the current version instead of suggesting a version that may not exist.
-- The agent's llama-family narration is advisory prose; every number in the reply comes
-  from the deterministic engine, never from the model.
+- The agent's Nebius narration is advisory prose; every number in the reply comes from
+  the deterministic engine, never from the model. With no key the reply uses the
+  deterministic note and reports `0ms / 0.0 tok/s` because no call was made.

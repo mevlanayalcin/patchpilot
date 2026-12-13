@@ -124,7 +124,7 @@ class NebiusClient:
             return {
                 "text": fallback_text,
                 "telemetry": self._telemetry(
-                    latencyMs=elapsed_ms(),
+                    latencyMs=0,
                     simulated=True,
                     fallback=True,
                     reason="nebius_api_key_missing",

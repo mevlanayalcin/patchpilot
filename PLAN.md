@@ -28,9 +28,11 @@ directly with `follow_redirects=False`, a 4s timeout, a 64KB read cap and only f
 `main`/`master` and the two manifest names. Any other URL is refused before a socket is
 opened.
 
-**Batch OSV, hydrate the top 12.** One `querybatch` call for all packages, then at most
-12 detail fetches concurrently. That bounds the worst case while still giving CVE ids,
-aliases, severity and fixed versions for the findings users actually see.
+**Batch OSV, hydrate the top 12 without hiding the rest.** One `querybatch` call for all
+packages, then at most 12 detail fetches concurrently, round-robin across packages so one
+noisy dependency cannot consume the budget. Ids outside the budget remain in the report
+as `UNKNOWN`/`unhydrated`, and `osv_status` records success, skips, hydration and
+truncation. A failed lookup is never rendered as CLEAN.
 
 **Scoring is arithmetic, not vibes.** Fixed penalties per severity, deprecation, license
 risk, major bump and conflict, clamped to 0-100, mapped to A-F. Two runs on the same
@@ -51,10 +53,13 @@ the plan the user sees in the cart rather than a partial view.
 **Conflict engine stays deterministic and small.** Five peer rules (`react`/`react-dom`,
 `next`/`react`, `fastapi`/`pydantic`, `@types/react`/`react`, `typescript`/
 `@typescript-eslint/*`), one `MAJOR_BREAK` rule for staged upgrades, one
-`LICENSE_POLICY` rule for copyleft. Each conflict carries `pin_safe_minor`,
-`swap_alternative` and/or `rollback` resolutions with concrete target versions; the UI
-and `/api/simulate-upgrade` both replay the same function, so the cart, the API and the
-tests cannot disagree.
+`LICENSE_POLICY` rule for copyleft. Peer checks run on the versions actually installed,
+not on hypothetical latest versions; the TypeScript rule evaluates the plugin's published
+`peerDependencies.typescript` range against the TypeScript version and skips a package
+that does not publish one instead of guessing from major numbers. Each conflict carries
+`pin_safe_minor`, `swap_alternative` and/or `rollback` resolutions with concrete target
+versions; the UI and `/api/simulate-upgrade` both replay the same function, so the cart,
+the API and the tests cannot disagree.
 
 **SLA before narration.** `asyncio.wait_for` wraps parse + analyze + complete with a 15s
 budget (env `AGENT_SLA_SECONDS`) and the LLM itself times out at 8s. If the SLA trips,

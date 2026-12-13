@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
 import json
 import os
 import re
+import secrets
 import sys
 import time
 from collections import OrderedDict
@@ -165,6 +165,10 @@ def _detect_intent(text: str) -> str:
     lowered = text.strip().lower()
     if lowered in {"help", "?", "/help", "usage", "start"} or lowered.startswith("help "):
         return "help"
+    # A message that carries package specs (or an explicit audit verb) is an audit,
+    # even when it also mentions a follow-up keyword such as "alternatives".
+    if _looks_like_audit_request(lowered):
+        return "audit"
     if "safe only" in lowered or lowered in {"safe-only", "safe"}:
         return "safe_only"
     if "alternatives" in lowered or lowered in {"alternative", "alt"}:
@@ -174,6 +178,25 @@ def _detect_intent(text: str) -> str:
     if lowered.startswith("compare ") or lowered.startswith("compare:"):
         return "compare"
     return "audit"
+
+
+def _looks_like_audit_request(lowered: str) -> bool:
+    if lowered.startswith("audit"):
+        return True
+    markers = (
+        "npm:",
+        "pypi:",
+        "package.json",
+        "requirements.txt",
+        "requirements.in",
+        "github.com/",
+        "http://",
+        "https://",
+    )
+    if any(marker in lowered for marker in markers):
+        return True
+    # Inline natural language specs such as "lodash@4.17.20" still need an audit.
+    return bool(re.search(r"[a-z0-9@/_-]+@\d", lowered) or re.search(r"[a-z0-9_-]+==\d", lowered))
 
 
 def _telemetry_line(telemetry: dict | None) -> str:
@@ -237,7 +260,18 @@ def _finding_lines(analysis: dict, limit: int = MAX_FINDINGS) -> list[str]:
         if len(lines) >= limit:
             break
     if not lines:
-        lines.append("- No known CVEs for the audited versions.")
+        unverified = [
+            row
+            for row in rows
+            if row.get("findings_status") not in {None, "clean"}
+        ]
+        if unverified:
+            lines.append(
+                f"- No hydrated CVEs, but {len(unverified)} package(s) are unverified — "
+                "this is not a clean result (see coverage below)."
+            )
+        else:
+            lines.append("- No known CVEs for the audited versions.")
     for row in rows:
         if len(lines) >= limit:
             break
@@ -249,12 +283,18 @@ def _finding_lines(analysis: dict, limit: int = MAX_FINDINGS) -> list[str]:
 def _finding_line(row: dict, vuln: dict) -> str:
     identifier = vuln.get("cve") or vuln.get("id") or "OSV"
     severity = str(vuln.get("severity") or "HIGH").upper()
-    fix = vuln.get("fixed") or row.get("minimal_safe_version") or "no fix published"
+    fixed = vuln.get("fixed")
+    if fixed:
+        fix_text = f" · fix `{fixed}`"
+    elif vuln.get("unhydrated"):
+        fix_text = " · fix unknown (not hydrated)"
+    else:
+        fix_text = " · no fix published"
     summary = (vuln.get("summary") or "").strip().rstrip(".")
     summary_text = f" — {summary}" if summary else ""
     return (
         f"- `{row['name']}@{row.get('current_version')}` **{severity}** {identifier}"
-        f"{summary_text} · fix `{fix}`"
+        f"{summary_text}{fix_text}"
     )
 
 
@@ -571,6 +611,11 @@ def _compare_verdict(left: dict, right: dict) -> str:
     right_rank = severity_rank(right.get("severity"))
     if left_rank == right_rank == 0:
         return "Both are clean; decide on license and maintenance signals."
+    if left_rank == right_rank:
+        return (
+            f"Both are equally risky ({left.get('severity')} vs {right.get('severity')}); "
+            f"decide on license, maintenance signals and how deep each package is in the tree."
+        )
     safer = left if left_rank < right_rank else right
     riskier = right if safer is left else left
     return (
@@ -824,13 +869,46 @@ def build_chat_protocol():
     return protocol
 
 
+def _seed_file() -> Path:
+    configured = (os.getenv("PATCHPILOT_SEED_FILE") or "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    state_dir = (os.getenv("PATCHPILOT_STATE_DIR") or "").strip()
+    base = Path(state_dir).expanduser() if state_dir else Path.home() / ".patchpilot"
+    return base / "agent_seed"
+
+
 def agent_seed() -> str:
-    """Seed from the environment, else a deterministic per-agent derivation."""
+    """Return a private, stable seed: env override or a 0600 mode persisted file.
+
+    The old public ``sha256("patchpilot-seed::<name>")`` derivation let anyone
+    reproduce the identity; the seed is now 256 bits from the OS CSPRNG and the
+    file is readable by the operator only.
+    """
     seed = (os.getenv("AGENT_SEED") or "").strip()
     if seed:
         return seed
-    name = os.getenv("AGENT_NAME") or "patchpilot"
-    return hashlib.sha256(f"patchpilot-seed::{name}".encode("utf-8")).hexdigest()
+    path = _seed_file()
+    try:
+        existing = path.read_text(encoding="utf-8").strip()
+    except (FileNotFoundError, OSError):
+        existing = ""
+    if existing:
+        return existing
+    generated = secrets.token_hex(32)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        # Another process created the seed between the read and the exclusive open.
+        return path.read_text(encoding="utf-8").strip()
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(generated + "\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return generated
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -838,6 +916,17 @@ def _env_bool(name: str, default: bool) -> bool:
     if raw is None or not str(raw).strip():
         return default
     return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _event_loop() -> asyncio.AbstractEventLoop:
+    """Return a loop usable by uAgents both in the CLI and in a sync test call."""
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    return loop
 
 
 def build_agent():
@@ -855,6 +944,7 @@ def build_agent():
             "upgrade paths."
         ),
         handle=handle,
+        loop=_event_loop(),
     )
 
 
